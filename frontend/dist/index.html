@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>mobi</title>
+  <link rel="stylesheet" href="styles/main.css" />
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar" class="sidebar hidden" aria-label="Document Index">
+      <div class="sidebar-header">
+        <span id="sidebar-title">Index</span>
+        <span id="sidebar-source-badge" class="source-badge"></span>
+      </div>
+      <div id="outline-tree" class="outline-tree"></div>
+    </aside>
+
+    <aside id="highlights-sidebar" class="sidebar hidden" aria-label="Highlights">
+      <div class="sidebar-header">
+        <span>Highlights</span>
+        <span id="highlights-count" class="source-badge">0</span>
+      </div>
+      <div id="highlights-list" class="outline-tree"></div>
+    </aside>
+
+    <aside id="bookmarks-sidebar" class="sidebar hidden" aria-label="Bookmarks">
+      <div class="sidebar-header">
+        <span>Bookmarks</span>
+        <span id="bookmarks-count" class="source-badge">0</span>
+      </div>
+      <div id="bookmarks-list" class="outline-tree"></div>
+    </aside>
+
+    <main id="viewport" class="viewport" tabindex="0">
+      <div id="pages-container" class="pages-container"></div>
+    </main>
+  </div>
+
+  <div id="hud" class="hud" aria-live="polite">
+    <span id="hud-sequence" class="hud-seq hidden"></span>
+    <span id="hud-page">1 / 1</span>
+    <span class="hud-sep">·</span>
+    <span id="hud-zoom">100%</span>
+    <span id="hud-dirty" class="hud-dirty hidden" title="Unsaved changes">●</span>
+  </div>
+
+  <div id="hint-overlay" class="hint-overlay hidden" aria-hidden="true"></div>
+  <div id="link-tooltip" class="link-tooltip hidden" role="tooltip">Open link</div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <div id="close-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="close-modal-title">
+    <div class="modal-card">
+      <h2 id="close-modal-title">Unsaved Changes</h2>
+      <p>You have unsaved highlights in this PDF. Save before closing?</p>
+      <div class="modal-actions">
+        <button id="btn-save" class="btn btn-primary" data-action="save"><u>S</u>ave</button>
+        <button id="btn-discard" class="btn btn-danger" data-action="discard"><u>D</u>iscard</button>
+        <button id="btn-cancel" class="btn" data-action="cancel"><u>C</u>ancel</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

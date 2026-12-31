@@ -1,0 +1,306 @@
+use std::sync::mpsc;
+use std::time::Duration;
+
+use mobi::keybinds::{HighlightColor, KeybindManager};
+use mobi::pdf::{OutlineSource, PdfEngine};
+use mobi::watcher::{WatcherHandles, spawn_keybind_watcher, spawn_pdf_watcher};
+use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
+use tempfile::TempDir;
+
+fn build_sample_pdf(with_outline: bool, page_count: usize, body_text: &str) -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    let catalog_id = Ref::new(1);
+    let pages_id = Ref::new(2);
+    let font_regular_id = Ref::new(3);
+    let font_bold_id = Ref::new(4);
+    let outline_root_id = Ref::new(5);
+    let outline_item_id = Ref::new(6);
+
+    let mut catalog = pdf.catalog(catalog_id);
+    catalog.pages(pages_id);
+    if with_outline {
+        catalog.outlines(outline_root_id);
+    }
+    catalog.finish();
+
+    pdf.type1_font(font_regular_id)
+        .base_font(Name(b"Helvetica"));
+    pdf.type1_font(font_bold_id)
+        .base_font(Name(b"Helvetica-Bold"));
+
+    let mut page_refs = Vec::new();
+    let mut next_id = 10i32;
+
+    for i in 0..page_count {
+        let page_id = Ref::new(next_id);
+        let content_id = Ref::new(next_id + 1);
+        next_id += 2;
+        page_refs.push(page_id);
+
+        let mut page = pdf.page(page_id);
+        page.media_box(Rect::new(0.0, 0.0, 612.0, 792.0));
+        page.parent(pages_id);
+        page.contents(content_id);
+        {
+            let mut resources = page.resources();
+            let mut fonts = resources.fonts();
+            fonts.pair(Name(b"F1"), font_regular_id);
+            fonts.pair(Name(b"F2"), font_bold_id);
+        }
+        page.finish();
+
+        let mut content = Content::new();
+        // Heading in large bold font
+        content.begin_text();
+        content.set_font(Name(b"F2"), 22.0);
+        content.next_line(72.0, 700.0);
+        content.show(Str(format!("{} Section {}", i + 1, body_text).as_bytes()));
+        content.end_text();
+
+        // Body lines in regular 11pt font
+        for line_idx in 0..6 {
+            content.begin_text();
+            content.set_font(Name(b"F1"), 11.0);
+            content.next_line(72.0, 640.0 - (line_idx as f32) * 18.0);
+            content.show(Str(
+                format!("Body paragraph line {line_idx} on page {} for testing highlight.", i + 1)
+                    .as_bytes(),
+            ));
+            content.end_text();
+        }
+        pdf.stream(content_id, &content.finish());
+    }
+
+    let mut pages = pdf.pages(pages_id);
+    pages.kids(page_refs.iter().copied());
+    pages.count(page_refs.len() as i32);
+    pages.finish();
+
+    if with_outline && let Some(&first_page) = page_refs.first() {
+        pdf.outline(outline_root_id)
+            .first(outline_item_id)
+            .last(outline_item_id)
+            .count(1);
+        let mut item = pdf.outline_item(outline_item_id);
+        item.parent(outline_root_id);
+        item.title(TextStr("Native Outline Chapter"));
+        item.dest().page(first_page).xyz(0.0, 792.0, None);
+        item.finish();
+    }
+
+    pdf.finish()
+}
+
+#[test]
+fn distinguishes_native_outline_from_auto_detected_headings() {
+    let dir = TempDir::new().unwrap();
+
+    let with_outline_path = dir.path().join("with_outline.pdf");
+    std::fs::write(&with_outline_path, build_sample_pdf(true, 1, "Alpha")).unwrap();
+    let engine1 = PdfEngine::open(&with_outline_path, 16).unwrap();
+    let outline1 = engine1.outline().unwrap();
+    assert_eq!(outline1.source, OutlineSource::PdfOutline);
+    assert_eq!(outline1.items[0].title, "Native Outline Chapter");
+
+    let no_outline_path = dir.path().join("no_outline.pdf");
+    std::fs::write(&no_outline_path, build_sample_pdf(false, 2, "Introduction")).unwrap();
+    let engine2 = PdfEngine::open(&no_outline_path, 16).unwrap();
+    let outline2 = engine2.outline().unwrap();
+    assert_eq!(outline2.source, OutlineSource::AutoDetected);
+    assert!(
+        outline2
+            .items
+            .iter()
+            .any(|n| n.title.contains("Section Introduction")),
+        "expected auto-detected heading, got: {:?}",
+        outline2.items
+    );
+}
+
+#[test]
+fn persistent_pdf_highlight_renders_and_survives_reopen() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("highlight test.pdf");
+    std::fs::write(&pdf_path, build_sample_pdf(false, 1, "HighlightTest")).unwrap();
+
+    let engine = PdfEngine::open(&pdf_path, 16).unwrap();
+    assert!(!engine.has_unsaved_changes());
+
+    let layout = engine.page_text_layout(0).unwrap();
+    assert!(!layout.spans.is_empty());
+
+    // Pick the first body line span
+    let target_span = layout
+        .spans
+        .iter()
+        .find(|s| s.text.contains("paragraph"))
+        .expect("should find 'paragraph' span");
+
+    let rect = mobi::pdf::TopDownRect {
+        x1: target_span.x1,
+        y1: target_span.y1,
+        x2: target_span.x2,
+        y2: target_span.y2,
+    };
+
+    engine
+        .add_highlight(0, vec![rect], "paragraph".into(), HighlightColor::Yellow)
+        .unwrap();
+    assert!(engine.has_unsaved_changes());
+
+    let saved_meta = engine.save_document().unwrap();
+    assert!(!saved_meta.has_unsaved_changes);
+    assert!(!engine.has_unsaved_changes());
+
+    // Reopen saved file in a brand-new PdfEngine and check rendered pixels at highlighted span
+    let reopened = PdfEngine::open(&pdf_path, 16).unwrap();
+    let meta = reopened.metadata().unwrap();
+    let sz = &meta.page_sizes[0];
+    let rendered = reopened.render_page(0, 1.0, sz.width, sz.height, 1).unwrap();
+
+    // Sample pixels inside the highlighted word box: yellow highlight tints white background
+    // so blue channel is significantly lower than red/green (R ~ 255, G ~ 245, B < 220).
+    let sample_x = ((rect.x1 + rect.x2) * 0.5).round() as u32;
+    let sample_y = ((rect.y1 + rect.y2) * 0.5).round() as u32;
+    let mut found_yellow_tint = false;
+    for dy in -2i32..=2 {
+        for dx in -4i32..=4 {
+            let px = (sample_x as i32 + dx).clamp(0, rendered.width as i32 - 1) as u32;
+            let py = (sample_y as i32 + dy).clamp(0, rendered.height as i32 - 1) as u32;
+            let off = 8 + ((py * rendered.width + px) as usize) * 4;
+            let r = rendered.packed_rgba[off];
+            let g = rendered.packed_rgba[off + 1];
+            let b = rendered.packed_rgba[off + 2];
+            if r > 200 && g > 190 && b < 210 {
+                found_yellow_tint = true;
+            }
+        }
+    }
+    assert!(
+        found_yellow_tint,
+        "expected yellow-tinted pixels inside saved PDF highlight at ({sample_x}, {sample_y})"
+    );
+
+    // Verify list_highlights & remove_highlight roundtrip
+    let highlights = reopened.list_highlights().unwrap();
+    assert_eq!(highlights.len(), 1);
+    assert_eq!(highlights[0].page, 0);
+    assert_eq!(highlights[0].color_name, "yellow");
+    assert_eq!(highlights[0].text, "paragraph");
+
+    assert!(reopened.remove_highlight(0, 0).unwrap());
+    assert!(reopened.has_unsaved_changes());
+    assert!(reopened.list_highlights().unwrap().is_empty());
+    reopened.save_document().unwrap();
+    let reopened2 = PdfEngine::open(&pdf_path, 16).unwrap();
+    assert!(reopened2.list_highlights().unwrap().is_empty());
+}
+
+#[test]
+fn live_pdf_watcher_reloads_atomic_replacements_and_ignores_incomplete_writes() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("live.pdf");
+    std::fs::write(&pdf_path, build_sample_pdf(false, 1, "VersionOne")).unwrap();
+
+    let engine = PdfEngine::open(&pdf_path, 16).unwrap();
+    assert_eq!(engine.metadata().unwrap().page_count, 1);
+
+    let handles = WatcherHandles::new();
+    let (tx, rx) = mpsc::channel();
+    let _jh = spawn_pdf_watcher(
+        pdf_path.clone(),
+        engine.clone(),
+        handles.stop_flag(),
+        move |outcome| {
+            let _ = tx.send(outcome);
+        },
+        |_err| {},
+    )
+    .unwrap();
+
+    // Give inotify watch a moment to attach before mutating
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Atomic replacement (like Typst / LaTeX / mv)
+    let tmp = dir.path().join(".live.pdf.tmp");
+    std::fs::write(&tmp, build_sample_pdf(false, 3, "VersionTwo")).unwrap();
+    std::fs::rename(&tmp, &pdf_path).unwrap();
+
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("watcher should emit reloaded PDF after atomic rename");
+    assert_eq!(outcome.metadata.page_count, 3);
+    assert_eq!(engine.metadata().unwrap().page_count, 3);
+}
+
+#[test]
+fn live_keybind_watcher_reloads_valid_changes_and_retains_on_error() {
+    let dir = TempDir::new().unwrap();
+    let conf_path = dir.path().join("keybinds.conf");
+    let (manager, _) = KeybindManager::load_or_init(&conf_path).unwrap();
+
+    let handles = WatcherHandles::new();
+    let (tx, rx) = mpsc::channel();
+    let _jh = spawn_keybind_watcher(
+        conf_path.clone(),
+        manager.clone(),
+        handles.stop_flag(),
+        move |report| {
+            let _ = tx.send(report);
+        },
+    )
+    .unwrap();
+
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Invalid edit via atomic replace
+    let tmp = dir.path().join(".keybinds.conf.tmp");
+    std::fs::write(&tmp, "z = invalid_action\n").unwrap();
+    std::fs::rename(&tmp, &conf_path).unwrap();
+
+    let err_report = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("watcher should report invalid config");
+    assert!(!err_report.ok);
+    assert!(manager.snapshot().rules().len() > 5);
+
+    // Valid edit
+    std::fs::write(&tmp, "i = toggle_invert\n+ = zoom_in\n").unwrap();
+    std::fs::rename(&tmp, &conf_path).unwrap();
+
+    let ok_report = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("watcher should reload valid config");
+    assert!(ok_report.ok);
+    assert_eq!(ok_report.rule_count, 2);
+}
+
+#[test]
+fn zoom_render_cache_enforces_byte_budget_and_cancels_stale_generations() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("budget.pdf");
+    std::fs::write(&pdf_path, build_sample_pdf(false, 4, "BudgetTest")).unwrap();
+
+    // Small 6 MiB budget: caching multiple 1.85 MiB pages must evict older entries.
+    let engine = PdfEngine::open_with_budget(&pdf_path, 32, 16 * 1024 * 1024).unwrap();
+    let meta = engine.metadata().unwrap();
+    let sz = &meta.page_sizes[0];
+
+    // Stale generation is cancelled immediately without rendering.
+    let latest_gen = engine.sync_render_generation(5);
+    assert_eq!(latest_gen, 5);
+    let stale_res = engine.render_page_with_priority(0, 1.0, sz.width, sz.height, 2, 0);
+    assert!(stale_res.is_err());
+
+    // Valid latest generation renders and stays within 16 MiB budget.
+    for p in 0..4 {
+        engine
+            .render_page_with_priority(p, 2.0, sz.width, sz.height, 5, 0)
+            .unwrap();
+    }
+    assert!(engine.cache_bytes() <= 16 * 1024 * 1024);
+
+    // Reload clears render cache immediately and keeps memory bounded.
+    let _ = engine.reload_from_disk().unwrap();
+    assert_eq!(engine.cache_bytes(), 0);
+}

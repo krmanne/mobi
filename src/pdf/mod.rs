@@ -1,0 +1,12 @@
+pub mod annotations;
+pub mod document;
+pub mod outline;
+pub mod renderer;
+
+pub use annotations::{
+    HighlightDto, PageTextLayout, TopDownRect, add_highlight_to_page, extract_page_text_layout,
+    list_document_highlights, remove_highlight_from_page,
+};
+pub use document::{DocumentMetadata, PageSize, PdfEngine, ReloadOutcome};
+pub use outline::{DocumentOutline, OutlineNode, OutlineSource, extract_outline};
+pub use renderer::{RenderCacheKey, RenderedPage};

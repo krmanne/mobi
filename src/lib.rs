@@ -1,0 +1,10 @@
+pub mod app;
+pub mod bookmarks;
+pub mod cli;
+pub mod config;
+pub mod detach;
+pub mod error;
+pub mod keybinds;
+pub mod links;
+pub mod pdf;
+pub mod watcher;
