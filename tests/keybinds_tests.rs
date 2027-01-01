@@ -59,6 +59,15 @@ fn parses_default_keybinds_and_dispatches_all_defaults() {
         }
     );
 
+    // Shift+o toggles History sidebar
+    let shift_o = normalize_dom_chord(false, false, true, "O").unwrap();
+    assert_eq!(
+        dispatcher.feed(shift_o, &keymap),
+        DispatchResult::Matched {
+            action: ResolvedAction::ToggleHistorySidebar
+        }
+    );
+
     // Shift+l activates link-hint mode without colliding with lowercase l
     let shift_l = normalize_dom_chord(false, false, true, "L").unwrap();
     assert_eq!(

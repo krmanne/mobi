@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod detach;
 pub mod error;
+pub mod history;
 pub mod keybinds;
 pub mod links;
 pub mod pdf;

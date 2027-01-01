@@ -35,6 +35,7 @@ f = toggle_fullscreen
 Shift+w = fit_width
 Shift+h = toggle_highlights_sidebar
 Shift+m = toggle_bookmarks_sidebar
+Shift+o = toggle_history_sidebar
 Shift+l = activate_link_hints
 Ctrl+ScrollDown = zoom_in
 Ctrl+ScrollUp = zoom_out
@@ -261,6 +262,7 @@ fn resolve_static_action(action: &Action) -> Option<ResolvedAction> {
         Action::ToggleSidebar => ResolvedAction::ToggleSidebar,
         Action::ToggleHighlightsSidebar => ResolvedAction::ToggleHighlightsSidebar,
         Action::ToggleBookmarksSidebar => ResolvedAction::ToggleBookmarksSidebar,
+        Action::ToggleHistorySidebar => ResolvedAction::ToggleHistorySidebar,
         Action::SaveDocument => ResolvedAction::SaveDocument,
         Action::Quit => ResolvedAction::Quit,
         Action::Cancel => ResolvedAction::Cancel,

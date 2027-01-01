@@ -140,6 +140,20 @@ body {
   background: var(--surface-hover);
 }
 
+.panel-item.active-doc {
+  background: rgba(110, 168, 254, 0.12);
+  border-left: 2px solid var(--accent);
+}
+
+.history-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .panel-item-main {
   flex: 1;
   min-width: 0;

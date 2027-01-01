@@ -50,14 +50,41 @@ interface ViewerSettings {
   zoom_step: number;
 }
 
+interface HistoryEntryDto {
+  canonical_path: string;
+  file_name: string;
+  title: string | null;
+  last_opened_at: number;
+}
+
+interface ReadingPositionDto {
+  page: number;
+  y_ratio: number;
+  x_ratio: number;
+  zoom: number;
+  fit_mode: FitMode;
+}
+
 interface InitialViewerPayload {
   metadata: DocumentMetadata;
   outline: DocumentOutline;
   initial_page: number;
+  has_explicit_page: boolean;
+  initial_position: ReadingPositionDto | null;
   bookmarks: BookmarkEntryDto[];
   highlights: HighlightDto[];
+  history: HistoryEntryDto[];
   keybind_report: KeybindReloadReport;
   settings: ViewerSettings;
+}
+
+interface SwitchDocumentPayload {
+  metadata: DocumentMetadata;
+  outline: DocumentOutline;
+  initial_position: ReadingPositionDto | null;
+  bookmarks: BookmarkEntryDto[];
+  highlights: HighlightDto[];
+  history: HistoryEntryDto[];
 }
 
 interface BookmarkEntryDto {
@@ -148,6 +175,7 @@ type ResolvedAction =
   | { type: "toggle_sidebar" }
   | { type: "toggle_highlights_sidebar" }
   | { type: "toggle_bookmarks_sidebar" }
+  | { type: "toggle_history_sidebar" }
   | { type: "save_document" }
   | { type: "quit" }
   | { type: "cancel" }
@@ -335,6 +363,9 @@ class MobiViewer {
   private bookmarksSidebar = document.getElementById("bookmarks-sidebar") as HTMLElement;
   private bookmarksCountEl = document.getElementById("bookmarks-count") as HTMLElement;
   private bookmarksListEl = document.getElementById("bookmarks-list") as HTMLElement;
+  private historySidebar = document.getElementById("history-sidebar") as HTMLElement;
+  private historyCountEl = document.getElementById("history-count") as HTMLElement;
+  private historyListEl = document.getElementById("history-list") as HTMLElement;
   private hudSequence = document.getElementById("hud-sequence") as HTMLElement;
   private hudPage = document.getElementById("hud-page") as HTMLElement;
   private hudZoom = document.getElementById("hud-zoom") as HTMLElement;
@@ -352,6 +383,7 @@ class MobiViewer {
   private settings!: ViewerSettings;
   private bookmarks: BookmarkEntryDto[] = [];
   private highlights: HighlightDto[] = [];
+  private history: HistoryEntryDto[] = [];
 
   private slots: PageSlotState[] = [];
   private pageOffsets: number[] = [];
@@ -365,6 +397,8 @@ class MobiViewer {
   private sidebarVisible = false;
   private highlightsSidebarVisible = false;
   private bookmarksSidebarVisible = false;
+  private historySidebarVisible = false;
+  private pendingSwitchPath: string | null = null;
   private renderGen = 1;
   private sequenceActive = false;
   private toastTimer: number | null = null;
@@ -372,6 +406,8 @@ class MobiViewer {
   private closePromptOpen = false;
   private currentPage = 0;
   private lastAnchor = { page: 0, y_ratio: 0, x_ratio: 0 };
+  private initialized = false;
+  private positionSaveTimer: number | null = null;
 
   async init(): Promise<void> {
     const payload = await invoke<InitialViewerPayload>("init_viewer");
@@ -380,18 +416,47 @@ class MobiViewer {
     this.settings = payload.settings;
     this.bookmarks = payload.bookmarks ?? [];
     this.highlights = payload.highlights ?? [];
+    this.history = payload.history ?? [];
     this.zoom = payload.settings.default_zoom;
     this.updateSingleBindingMap(payload.keybind_report.single_bindings);
+
+    const savedPos = !payload.has_explicit_page ? payload.initial_position : null;
+    if (savedPos) {
+      this.fitMode = savedPos.fit_mode ?? "none";
+      if (this.fitMode === "none" && Number.isFinite(savedPos.zoom)) {
+        this.zoom = Math.min(
+          this.settings.max_zoom,
+          Math.max(this.settings.min_zoom, savedPos.zoom),
+        );
+      }
+    }
 
     this.buildPageSlots();
     this.renderOutline();
     this.renderHighlightsSidebar();
     this.renderBookmarksSidebar();
+    this.renderHistorySidebar();
     this.updateHud();
 
-    if (payload.initial_page > 0) {
-      this.scrollToPosition(payload.initial_page, 0, 0);
-    }
+    const applyStartupPosition = (): void => {
+      if (savedPos) {
+        const clamped = this.clampSavedPosition(savedPos);
+        if (this.fitMode !== "none") {
+          this.applyFitMode(clamped);
+        } else {
+          this.scrollToPosition(clamped.page, clamped.y_ratio, clamped.x_ratio);
+        }
+        this.lastAnchor = clamped;
+      } else if (payload.initial_page > 0) {
+        const page = Math.min(payload.initial_page, Math.max(0, this.metadata.page_count - 1));
+        this.scrollToPosition(page, 0, 0);
+        this.lastAnchor = { page, y_ratio: 0, x_ratio: 0 };
+      } else {
+        this.lastAnchor = { page: 0, y_ratio: 0, x_ratio: 0 };
+      }
+    };
+
+    applyStartupPosition();
 
     if (!payload.keybind_report.ok && payload.keybind_report.error) {
       this.showToast(`Keybind config warning: ${payload.keybind_report.error}`, "warn", 6000);
@@ -401,6 +466,8 @@ class MobiViewer {
     this.viewport.focus();
 
     window.requestAnimationFrame(() => {
+      applyStartupPosition();
+      this.initialized = true;
       this.renderVisibleAndAdjacent();
     });
   }
@@ -470,7 +537,18 @@ class MobiViewer {
       this.hideLinkTooltip();
       this.updateCurrentPageFromScroll();
       this.lastAnchor = this.capturePosition();
+      this.scheduleSaveReadingPosition();
     }, { passive: true });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        void this.flushReadingPosition();
+      }
+    });
+
+    window.addEventListener("beforeunload", () => {
+      void this.flushReadingPosition();
+    });
 
     window.addEventListener("resize", () => {
       if (this.linkHints.isActive()) {
@@ -660,11 +738,20 @@ class MobiViewer {
       case "toggle_bookmarks_sidebar":
         await this.toggleBookmarksSidebar();
         break;
+      case "toggle_history_sidebar":
+        await this.toggleHistorySidebar();
+        break;
       case "save_document":
         await this.saveDocument();
         break;
       case "quit":
-        await invoke("request_close");
+        if (this.positionSaveTimer !== null) {
+          window.clearTimeout(this.positionSaveTimer);
+          this.positionSaveTimer = null;
+        }
+        await invoke("request_close", {
+          leavingPosition: this.initialized ? this.currentReadingPosition() : null,
+        });
         break;
       case "cancel":
         window.getSelection()?.removeAllRanges();
@@ -1226,6 +1313,7 @@ class MobiViewer {
     this.lastAnchor = anchor;
     this.updateHud();
     this.scheduleZoomRender();
+    this.scheduleSaveReadingPosition();
   }
 
   private applyFitMode(anchor: { page: number; y_ratio: number; x_ratio: number }): void {
@@ -1242,6 +1330,7 @@ class MobiViewer {
     }
 
     this.setZoom(targetZoom, anchor);
+    this.scheduleSaveReadingPosition();
   }
 
   private async toggleFullscreen(): Promise<void> {
@@ -1293,7 +1382,14 @@ class MobiViewer {
     }
   }
 
-  private toggleSidebarPanel(which: "index" | "highlights" | "bookmarks"): void {
+  private async toggleHistorySidebar(): Promise<void> {
+    this.toggleSidebarPanel("history");
+    if (this.historySidebarVisible) {
+      await this.refreshHistory();
+    }
+  }
+
+  private toggleSidebarPanel(which: "index" | "highlights" | "bookmarks" | "history"): void {
     if (this.linkHints.isActive()) {
       this.cancelLinkHintMode();
     }
@@ -1305,9 +1401,12 @@ class MobiViewer {
     } else if (which === "highlights") {
       this.highlightsSidebarVisible = !this.highlightsSidebarVisible;
       this.highlightsSidebar.classList.toggle("hidden", !this.highlightsSidebarVisible);
-    } else {
+    } else if (which === "bookmarks") {
       this.bookmarksSidebarVisible = !this.bookmarksSidebarVisible;
       this.bookmarksSidebar.classList.toggle("hidden", !this.bookmarksSidebarVisible);
+    } else {
+      this.historySidebarVisible = !this.historySidebarVisible;
+      this.historySidebar.classList.toggle("hidden", !this.historySidebarVisible);
     }
 
     if (this.fitMode !== "none") {
@@ -1333,6 +1432,141 @@ class MobiViewer {
       this.renderBookmarksSidebar();
     } catch {
       // Ignore transient errors.
+    }
+  }
+
+  private async refreshHistory(): Promise<void> {
+    try {
+      this.history = await invoke<HistoryEntryDto[]>("list_history");
+      this.renderHistorySidebar();
+    } catch {
+      // Ignore transient errors.
+    }
+  }
+
+  private renderHistorySidebar(): void {
+    this.historyCountEl.textContent = String(this.history.length);
+    this.historyListEl.innerHTML = "";
+
+    if (this.history.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "outline-empty";
+      empty.textContent = "No document history yet.";
+      this.historyListEl.appendChild(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const entry of this.history) {
+      const row = document.createElement("div");
+      const isCurrent = entry.canonical_path === this.metadata.file_path;
+      row.className = isCurrent ? "panel-item active-doc" : "panel-item";
+
+      const main = document.createElement("div");
+      main.className = "panel-item-main";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "outline-label";
+      nameEl.textContent = entry.title ? `${entry.file_name} — ${entry.title}` : entry.file_name;
+      nameEl.title = entry.canonical_path;
+
+      const pathEl = document.createElement("div");
+      pathEl.className = "history-path";
+      pathEl.textContent = entry.canonical_path;
+      pathEl.title = entry.canonical_path;
+
+      main.appendChild(nameEl);
+      main.appendChild(pathEl);
+      row.appendChild(main);
+
+      row.addEventListener("click", () => {
+        if (!isCurrent) {
+          void this.requestSwitchDocument(entry.canonical_path);
+        }
+        this.viewport.focus();
+      });
+
+      frag.appendChild(row);
+    }
+    this.historyListEl.appendChild(frag);
+  }
+
+  private async requestSwitchDocument(targetPath: string): Promise<void> {
+    if (this.metadata.has_unsaved_changes) {
+      this.pendingSwitchPath = targetPath;
+      this.openCloseModal(
+        "Unsaved Changes",
+        "You have unsaved highlights in this PDF. Save before switching documents?"
+      );
+      return;
+    }
+    await this.performSwitchDocument(targetPath);
+  }
+
+  private async performSwitchDocument(targetPath: string): Promise<void> {
+    try {
+      if (this.linkHints.isActive()) {
+        this.cancelLinkHintMode();
+      }
+      this.hideLinkTooltip();
+      if (this.positionSaveTimer !== null) {
+        window.clearTimeout(this.positionSaveTimer);
+        this.positionSaveTimer = null;
+      }
+      const leavingPosition = this.initialized ? this.currentReadingPosition() : null;
+      const switched = await invoke<SwitchDocumentPayload>("switch_document", {
+        path: targetPath,
+        leavingPosition,
+      });
+      const wasInitialized = this.initialized;
+      this.initialized = false;
+
+      this.metadata = switched.metadata;
+      this.outline = switched.outline;
+      this.bookmarks = switched.bookmarks ?? [];
+      this.highlights = switched.highlights ?? [];
+      this.history = switched.history ?? [];
+      this.renderGen += 1;
+
+      const savedPos = switched.initial_position;
+      if (savedPos) {
+        this.fitMode = savedPos.fit_mode ?? "none";
+        if (this.fitMode === "none" && Number.isFinite(savedPos.zoom)) {
+          this.zoom = Math.min(
+            this.settings.max_zoom,
+            Math.max(this.settings.min_zoom, savedPos.zoom),
+          );
+        }
+      } else {
+        this.fitMode = "none";
+        this.zoom = this.settings.default_zoom;
+      }
+
+      this.buildPageSlots();
+      this.renderOutline();
+      this.renderHighlightsSidebar();
+      this.renderBookmarksSidebar();
+      this.renderHistorySidebar();
+
+      if (savedPos) {
+        const clamped = this.clampSavedPosition(savedPos);
+        if (this.fitMode !== "none") {
+          this.applyFitMode(clamped);
+        } else {
+          this.scrollToPosition(clamped.page, clamped.y_ratio, clamped.x_ratio);
+        }
+        this.lastAnchor = clamped;
+      } else {
+        const startPos = { page: 0, y_ratio: 0, x_ratio: 0 };
+        this.scrollToPosition(0, 0, 0);
+        this.lastAnchor = startPos;
+      }
+      this.initialized = wasInitialized;
+      this.updateHud();
+      this.renderVisibleAndAdjacent();
+      this.showToast(`Opened ${this.metadata.file_name}`, "info", 1800);
+    } catch (err) {
+      this.showToast(`Failed to open document: ${String(err)}`, "error", 5000);
     }
   }
 
@@ -1715,6 +1949,52 @@ class MobiViewer {
     }
   }
 
+  private clampSavedPosition(pos: ReadingPositionDto): { page: number; y_ratio: number; x_ratio: number } {
+    const maxPage = Math.max(0, this.metadata.page_count - 1);
+    return {
+      page: Math.min(Math.max(0, pos.page), maxPage),
+      y_ratio: Math.min(1, Math.max(0, pos.y_ratio)),
+      x_ratio: Math.min(1, Math.max(0, pos.x_ratio)),
+    };
+  }
+
+  private currentReadingPosition(): ReadingPositionDto {
+    const pos = this.capturePosition();
+    return {
+      page: pos.page,
+      y_ratio: pos.y_ratio,
+      x_ratio: pos.x_ratio,
+      zoom: this.zoom,
+      fit_mode: this.fitMode,
+    };
+  }
+
+  private scheduleSaveReadingPosition(): void {
+    if (!this.initialized) return;
+    if (this.positionSaveTimer !== null) {
+      window.clearTimeout(this.positionSaveTimer);
+    }
+    this.positionSaveTimer = window.setTimeout(() => {
+      this.positionSaveTimer = null;
+      void this.flushReadingPosition();
+    }, 250);
+  }
+
+  private async flushReadingPosition(): Promise<void> {
+    if (!this.initialized || this.metadata.page_count === 0) return;
+    if (this.positionSaveTimer !== null) {
+      window.clearTimeout(this.positionSaveTimer);
+      this.positionSaveTimer = null;
+    }
+    try {
+      await invoke("save_reading_position", {
+        position: this.currentReadingPosition(),
+      });
+    } catch {
+      // Best-effort background persistence; avoid surfacing errors during unload/scroll.
+    }
+  }
+
   private capturePosition(): { page: number; y_ratio: number; x_ratio: number } {
     this.updateCurrentPageFromScroll();
     const slotTop = this.pageOffsets[this.currentPage] ?? 0;
@@ -1766,7 +2046,14 @@ class MobiViewer {
     this.hudDirty.classList.toggle("hidden", !this.metadata.has_unsaved_changes);
   }
 
-  private openCloseModal(): void {
+  private openCloseModal(
+    title = "Unsaved Changes",
+    body = "You have unsaved highlights in this PDF. Save before closing?"
+  ): void {
+    const titleEl = document.getElementById("close-modal-title");
+    const bodyEl = this.closeModal.querySelector("p");
+    if (titleEl) titleEl.textContent = title;
+    if (bodyEl) bodyEl.textContent = body;
     this.closePromptOpen = true;
     this.closeModal.classList.remove("hidden");
   }
@@ -1774,8 +2061,29 @@ class MobiViewer {
   private async handleCloseModalAction(action: string): Promise<void> {
     this.closePromptOpen = false;
     this.closeModal.classList.add("hidden");
+    const switchTarget = this.pendingSwitchPath;
+    this.pendingSwitchPath = null;
+
+    if (switchTarget) {
+      if (action === "save") {
+        await this.saveDocument();
+        await this.performSwitchDocument(switchTarget);
+      } else if (action === "discard") {
+        await this.performSwitchDocument(switchTarget);
+      }
+      this.viewport.focus();
+      return;
+    }
+
     try {
-      await invoke("confirm_close_action", { action });
+      if (this.positionSaveTimer !== null) {
+        window.clearTimeout(this.positionSaveTimer);
+        this.positionSaveTimer = null;
+      }
+      await invoke("confirm_close_action", {
+        action,
+        leavingPosition: this.initialized ? this.currentReadingPosition() : null,
+      });
     } catch (err) {
       this.showToast(`Close action failed: ${String(err)}`, "error", 5000);
     }

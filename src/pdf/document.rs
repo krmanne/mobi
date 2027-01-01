@@ -174,6 +174,10 @@ enum PdfCommand {
     ReloadFromDisk {
         reply: mpsc::Sender<Result<ReloadOutcome>>,
     },
+    SwitchDocument {
+        new_path: PathBuf,
+        reply: mpsc::Sender<Result<ReloadOutcome>>,
+    },
     HasUnsavedChanges {
         reply: mpsc::Sender<bool>,
     },
@@ -602,6 +606,14 @@ impl PdfEngine {
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
     }
 
+    pub fn switch_document(&self, new_path: PathBuf) -> Result<ReloadOutcome> {
+        let (reply, rx) = mpsc::channel();
+        self.queue
+            .push_control(PdfCommand::SwitchDocument { new_path, reply })?;
+        rx.recv()
+            .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
+    }
+
     pub fn has_unsaved_changes(&self) -> bool {
         self.unsaved_flag.load(Ordering::SeqCst)
     }
@@ -636,7 +648,7 @@ impl PdfEngine {
 #[allow(clippy::too_many_arguments)]
 fn run_worker(
     queue: Arc<WorkQueue>,
-    path: PathBuf,
+    mut path: PathBuf,
     mut doc: poppler::Document,
     mut content_hash: String,
     cache: Arc<Mutex<BoundedRenderCache>>,
@@ -784,11 +796,52 @@ fn run_worker(
                 );
                 let _ = reply.send(res);
             }
+            PdfCommand::SwitchDocument { new_path, reply } => {
+                let res = switch_doc_inner(
+                    &mut path,
+                    new_path,
+                    &mut doc,
+                    &mut content_hash,
+                    &cache,
+                    &links_cache,
+                    &doc_generation,
+                    &mut has_unsaved,
+                    &unsaved_flag,
+                );
+                let _ = reply.send(res);
+            }
             PdfCommand::HasUnsavedChanges { reply } => {
                 let _ = reply.send(has_unsaved);
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_doc_inner(
+    path: &mut PathBuf,
+    new_path: PathBuf,
+    doc: &mut poppler::Document,
+    content_hash: &mut String,
+    cache: &Arc<Mutex<BoundedRenderCache>>,
+    links_cache: &Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
+    doc_generation: &Arc<AtomicU64>,
+    has_unsaved: &mut bool,
+    unsaved_flag: &Arc<AtomicBool>,
+) -> Result<ReloadOutcome> {
+    let canonical = std::fs::canonicalize(&new_path).unwrap_or(new_path);
+    let outcome = reload_doc_inner(
+        &canonical,
+        doc,
+        content_hash,
+        cache,
+        links_cache,
+        doc_generation,
+        has_unsaved,
+        unsaved_flag,
+    )?;
+    *path = canonical;
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]

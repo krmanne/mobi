@@ -4,15 +4,17 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
+use crate::config::AppPaths;
 use crate::error::{MobiError, Result};
+use crate::history::HistoryStore;
 
 /// Minimal, keyboard-driven PDF viewer.
 #[derive(Debug, Parser)]
 #[command(name = "mobi", version, about = "A minimal, keyboard-driven PDF viewer")]
 pub struct CliArgs {
-    /// Path to the PDF file to open.
+    /// Path to the PDF file to open (defaults to the last opened document if omitted).
     #[arg(value_name = "PDF_FILE")]
-    pub file: PathBuf,
+    pub file: Option<PathBuf>,
 
     /// Optional 1-indexed initial page to open.
     #[arg(short, long, value_name = "PAGE")]
@@ -42,13 +44,36 @@ pub struct LaunchConfig {
 }
 
 /// Parse CLI arguments and validate the target PDF path before starting the GUI.
+/// When no file argument is provided, resolves the most recently opened document from history.
 pub fn parse_and_validate() -> Result<LaunchConfig> {
     let args = CliArgs::parse();
-    let mut cfg = validate_pdf_path(&args.file, args.page)?;
+    let target_path = match args.file {
+        Some(path) => path,
+        None => {
+            let paths = AppPaths::resolve_and_ensure()?;
+            resolve_last_opened_from_history(&paths.history_file)?
+        }
+    };
+    let mut cfg = validate_pdf_path(&target_path, args.page)?;
     cfg.foreground = args.foreground;
     cfg.detached = args.detached;
     cfg.startup_fd = args.startup_fd;
     Ok(cfg)
+}
+
+/// Resolve the most recently opened valid PDF from a history file.
+pub fn resolve_last_opened_from_history(history_file: &Path) -> Result<PathBuf> {
+    let store = HistoryStore::load_or_create(history_file)?;
+    if let Some(existing) = store.latest_existing_path() {
+        return Ok(existing.clone());
+    }
+    if let Some(missing) = store.latest_path() {
+        return Err(MobiError::FileNotFound(missing.clone()));
+    }
+    Err(MobiError::Startup(
+        "no PDF file specified and no previously opened document in history (usage: mobi <PDF_FILE>)"
+            .into(),
+    ))
 }
 
 /// Resolve and validate a PDF file path (supports relative paths, spaces, and `~/`).

@@ -86,7 +86,10 @@ mobi ~/Documents/research.pdf
 mobi ./reports/annual-report.pdf
 mobi "my report with spaces.pdf"
 mobi --page 5 thesis.pdf
+mobi
 ```
+
+Running `mobi` with no file argument opens the most recently opened document from `~/.local/share/mobi/history.json`.
 
 ### Command-line options
 
@@ -111,13 +114,14 @@ mobi --page 5 thesis.pdf
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Minimal interface            | Viewport-focused layout with a subtle bottom-right HUD (`page / total`, zoom percentage, unsaved indicator) and no toolbars.                                                                                                                                                                               |
 | Document index sidebar       | Toggle with `t`. Shows embedded PDF outlines (`PDF Outline`) when available, or font-size/weight/layout-based automatic heading detection (`Auto Headings`) when the PDF has no outline.                                                                                                                   |
-| Highlights sidebar           | Toggle with `Shift + y`. Lists PDF highlights with colour swatch, page number, text snippet, click-to-jump navigation, and individual highlight deletion (`×`).                                                                                                                                            |
+| Highlights sidebar           | Toggle with `Shift + h`. Lists PDF highlights with colour swatch, page number, text snippet, click-to-jump navigation, and individual highlight deletion (`×`).                                                                                                                                            |
 | Bookmarks / Jumps sidebar    | Toggle with `Shift + m`. Lists positional bookmarks (letter, page number, saved scroll position and zoom), supports click-to-jump, and individual bookmark deletion (`×`).                                                                                                                                 |
-| Independent sidebars         | The document index, highlights, and bookmarks sidebars maintain independent visibility states and can remain open simultaneously.                                                                                                                                                                          |
+| History sidebar              | Toggle with `Shift + o`. Lists previously opened PDFs with the most recently opened document at the top; clicking an entry switches the viewer to that document.                                                                                                                                           |
+| Independent sidebars         | The document index, highlights, bookmarks, and history sidebars maintain independent visibility states and can remain open simultaneously.                                                                                                                                                                 |
 | Configurable keybindings     | Reads `~/.config/mobi/keybinds.conf` and hot-reloads changes without restarting. Invalid edits report an error toast and keep the previous valid keybindings active.                                                                                                                                       |
 | Live PDF reload              | Watches the opened PDF's parent directory, including atomic rename-replace workflows from Typst and LaTeX. Verifies `%PDF-` / `%%EOF` completeness before reloading and preserves current page, scroll position, zoom/fit mode, colour inversion, and sidebar states.                                      |
 | Optimized zooming            | Provides immediate GPU-scaled visual feedback on the existing canvas and text/link layers, double-buffered canvas replacement to prevent flicker, prioritized worker rendering with stale-generation cancellation, and a byte-bounded LRU page cache.                                                      |
-| Fit to width / height        | `Shift + w` fits the document to the available viewport width; `Shift + h` fits it to the available viewport height. Both account for open sidebars and padding and recalculate on window resize, fullscreen toggle, or sidebar toggles.                                                                   |
+| Fit to width / height        | `Shift + w` fits the document to the available viewport width; `fit_height` can also be bound in `keybinds.conf`. Fit-to-view accounts for open sidebars and padding and recalculates on window resize, fullscreen toggle, or sidebar toggles.                                                           |
 | Fullscreen                   | `f` toggles native Tauri window fullscreen while preserving reading position and zoom/fit state.                                                                                                                                                                                                           |
 | Colour inversion             | `i` inverts rendered PDF pages (`invert(1) hue-rotate(180deg)`) without altering application UI chrome.                                                                                                                                                                                                    |
 | Persistent PDF highlights    | Select text with the mouse (using Poppler character layout boxes), then use `h + <colour>` to create real PDF `/Highlight` annotations. Save changes with `Ctrl + s`.                                                                                                                                      |
@@ -140,9 +144,9 @@ Default shortcuts are defined in `~/.config/mobi/keybinds.conf`.
 | `-`                  | Zoom out.                                      |
 | `0`                  | Reset zoom to `100%`.                          |
 | `Shift + w`          | Fit document to width.                         |
-| `Shift + h`          | Fit document to height.                        |
-| `Shift + y`          | Toggle Highlights sidebar.                     |
+| `Shift + h`          | Toggle Highlights sidebar.                     |
 | `Shift + m`          | Toggle Bookmarks / Jumps sidebar.              |
+| `Shift + o`          | Toggle History sidebar.                        |
 | `Shift + l`          | Activate link-hint mode.                       |
 | `Ctrl + Scroll Down` | Zoom in.                                       |
 | `Ctrl + Scroll Up`   | Zoom out.                                      |
@@ -202,7 +206,7 @@ Configuration files live in:
 ~/.config/mobi/
 ```
 
-On first launch, `mobi` creates `~/.config/mobi/keybinds.conf` automatically if it is missing. Positional bookmarks are stored separately in `~/.local/share/mobi/bookmarks.json`.
+On first launch, `mobi` creates `~/.config/mobi/keybinds.conf` automatically if it is missing. Positional bookmarks are stored in `~/.local/share/mobi/bookmarks.json`, and opened-document history is stored in `~/.local/share/mobi/history.json`.
 
 ### Syntax
 
@@ -230,6 +234,7 @@ On first launch, `mobi` creates `~/.config/mobi/keybinds.conf` automatically if 
 | `toggle_sidebar`                               | Toggle the document index sidebar.                |
 | `toggle_highlights_sidebar`                    | Toggle the Highlights sidebar.                    |
 | `toggle_bookmarks_sidebar`                     | Toggle the Bookmarks / Jumps sidebar.             |
+| `toggle_history_sidebar`                       | Toggle the Document History sidebar.              |
 | `save_document` (`save`)                       | Save PDF highlights.                              |
 | `quit` (`close`)                               | Close mobi.                                       |
 | `cancel`                                       | Cancel the active sequence or mode.               |
@@ -258,9 +263,9 @@ f = toggle_fullscreen
 - = zoom_out
 0 = zoom_reset
 Shift+w = fit_width
-Shift+h = fit_height
-Shift+y = toggle_highlights_sidebar
+Shift+h = toggle_highlights_sidebar
 Shift+m = toggle_bookmarks_sidebar
+Shift+o = toggle_history_sidebar
 Shift+l = activate_link_hints
 Ctrl+ScrollDown = zoom_in
 Ctrl+ScrollUp = zoom_out
@@ -326,6 +331,9 @@ mobi/
 │   ├── bookmarks/
 │   │   ├── mod.rs
 │   │   └── storage.rs          # Per-PDF bookmarks indexed by path + content SHA-256
+│   ├── history/
+│   │   ├── mod.rs
+│   │   └── storage.rs          # Persistent MRU opened-document history store
 │   ├── links/
 │   │   ├── mod.rs
 │   │   ├── detection.rs        # PDF /Link annotation extraction and coordinate mapping

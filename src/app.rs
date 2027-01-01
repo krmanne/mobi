@@ -1,15 +1,16 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use crate::bookmarks::{BookmarkEntryDto, BookmarkPosition, BookmarkStore};
-use crate::cli::LaunchConfig;
+use crate::cli::{LaunchConfig, validate_pdf_path};
 use crate::config::{AppPaths, AppSettings};
 use crate::detach::StartupNotifier;
 use crate::error::{MobiError, Result};
+use crate::history::{HistoryEntry, HistoryStore, ReadingPosition};
 use crate::keybinds::{
     DispatchResult, HighlightColor, KeyChord, KeyDispatcher, KeyInput, KeybindManager,
     KeybindReloadReport,
@@ -31,11 +32,24 @@ pub struct ViewerSettingsDto {
 pub struct InitialViewerPayload {
     pub metadata: DocumentMetadata,
     pub outline: DocumentOutline,
+    pub has_explicit_page: bool,
     pub initial_page: usize,
+    pub initial_position: Option<ReadingPosition>,
     pub bookmarks: Vec<BookmarkEntryDto>,
     pub highlights: Vec<HighlightDto>,
+    pub history: Vec<HistoryEntry>,
     pub keybind_report: KeybindReloadReport,
     pub settings: ViewerSettingsDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SwitchDocumentPayload {
+    pub metadata: DocumentMetadata,
+    pub outline: DocumentOutline,
+    pub initial_position: Option<ReadingPosition>,
+    pub bookmarks: Vec<BookmarkEntryDto>,
+    pub highlights: Vec<HighlightDto>,
+    pub history: Vec<HistoryEntry>,
 }
 
 pub struct AppState {
@@ -46,10 +60,13 @@ pub struct AppState {
     pub initial_keybind_report: KeybindReloadReport,
     pub dispatcher: Mutex<KeyDispatcher>,
     pub bookmarks: Mutex<BookmarkStore>,
+    pub history: Mutex<HistoryStore>,
     pub settings: AppSettings,
+    pub has_explicit_page: bool,
     pub initial_page: usize,
     pub force_closing: AtomicBool,
     pub watchers: Mutex<Option<WatcherHandles>>,
+    pub pdf_watcher_stop: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 #[tauri::command]
@@ -83,13 +100,33 @@ fn init_viewer(state: tauri::State<'_, AppState>) -> Result<InitialViewerPayload
         .initial_page
         .min(metadata.page_count.saturating_sub(1));
     let highlights = state.engine.list_highlights()?;
+    let current_path = state
+        .canonical_path
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_else(|p| p.into_inner().clone());
+    let (history, saved_pos) = state
+        .history
+        .lock()
+        .map(|h| {
+            let pos = if state.has_explicit_page {
+                None
+            } else {
+                h.get_position(&current_path, Some(&metadata.content_hash))
+            };
+            (h.entries().to_vec(), pos)
+        })
+        .unwrap_or_default();
 
     Ok(InitialViewerPayload {
         metadata,
         outline,
+        has_explicit_page: state.has_explicit_page,
         initial_page,
+        initial_position: saved_pos,
         bookmarks,
         highlights,
+        history,
         keybind_report: state.initial_keybind_report.clone(),
         settings: ViewerSettingsDto {
             default_zoom: state.settings.default_zoom,
@@ -367,6 +404,117 @@ fn delete_bookmark(
 }
 
 #[tauri::command]
+fn list_history(state: tauri::State<'_, AppState>) -> Vec<HistoryEntry> {
+    state
+        .history
+        .lock()
+        .map(|h| h.entries().to_vec())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_reading_position(
+    state: tauri::State<'_, AppState>,
+    position: ReadingPosition,
+) -> Result<()> {
+    let path = state
+        .canonical_path
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_else(|p| p.into_inner().clone());
+    let hash = state
+        .content_hash
+        .lock()
+        .map(|h| h.clone())
+        .unwrap_or_else(|h| h.into_inner().clone());
+    let mut hist = state
+        .history
+        .lock()
+        .map_err(|_| MobiError::Internal("history store lock poisoned".into()))?;
+    hist.update_position(&path, Some(&hash), position)
+}
+
+#[tauri::command]
+async fn switch_document(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    path: String,
+    leaving_position: Option<ReadingPosition>,
+) -> Result<SwitchDocumentPayload> {
+    if let Some(pos) = leaving_position {
+        let cur_path = state
+            .canonical_path
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_else(|p| p.into_inner().clone());
+        let cur_hash = state
+            .content_hash
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|h| h.into_inner().clone());
+        if let Ok(mut hist) = state.history.lock() {
+            let _ = hist.update_position(&cur_path, Some(&cur_hash), pos);
+        }
+    }
+
+    let target = validate_pdf_path(&PathBuf::from(&path), None)?;
+    let engine = state.engine.clone();
+    let new_path = target.pdf_path.clone();
+
+    let outcome = tauri::async_runtime::spawn_blocking(move || engine.switch_document(new_path))
+        .await
+        .map_err(|e| MobiError::Internal(format!("switch document task failed: {e}")))??;
+
+    if let Ok(mut guard) = state.canonical_path.lock() {
+        *guard = target.pdf_path.clone();
+    }
+    if let Ok(mut guard) = state.content_hash.lock() {
+        *guard = outcome.metadata.content_hash.clone();
+    }
+
+    let bookmarks = if let Ok(mut store) = state.bookmarks.lock() {
+        let _ = store.register_document(&target.pdf_path, &outcome.metadata.content_hash);
+        store.list_bookmarks(&target.pdf_path, &outcome.metadata.content_hash)
+    } else {
+        Vec::new()
+    };
+
+    let (history, initial_position) = if let Ok(mut hist) = state.history.lock() {
+        let _ = hist.record_open_with_hash(
+            &target.pdf_path,
+            outcome.metadata.title.clone(),
+            Some(outcome.metadata.content_hash.clone()),
+        );
+        let pos = hist.get_position(&target.pdf_path, Some(&outcome.metadata.content_hash));
+        (hist.entries().to_vec(), pos)
+    } else {
+        (Vec::new(), None)
+    };
+
+    let highlights = {
+        let eng = state.engine.clone();
+        tauri::async_runtime::spawn_blocking(move || eng.list_highlights())
+            .await
+            .map_err(|e| MobiError::Internal(format!("list highlights failed: {e}")))??
+    };
+
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_title(&format!("mobi — {}", outcome.metadata.file_name));
+    }
+
+    start_pdf_watcher_for_path(&app, &state, target.pdf_path, state.engine.clone());
+
+    Ok(SwitchDocumentPayload {
+        metadata: outcome.metadata,
+        outline: outcome.outline,
+        initial_position,
+        bookmarks,
+        highlights,
+        history,
+    })
+}
+
+#[tauri::command]
 fn toggle_fullscreen(app: tauri::AppHandle) -> Result<bool> {
     let win = app
         .get_webview_window("main")
@@ -381,7 +529,26 @@ fn toggle_fullscreen(app: tauri::AppHandle) -> Result<bool> {
 }
 
 #[tauri::command]
-fn request_close(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<()> {
+fn request_close(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    leaving_position: Option<ReadingPosition>,
+) -> Result<()> {
+    if let Some(pos) = leaving_position {
+        let path = state
+            .canonical_path
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_else(|p| p.into_inner().clone());
+        let hash = state
+            .content_hash
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|h| h.into_inner().clone());
+        if let Ok(mut hist) = state.history.lock() {
+            let _ = hist.update_position(&path, Some(&hash), pos);
+        }
+    }
     if state.engine.has_unsaved_changes_sync() {
         let _ = app.emit("close-confirmation-requested", ());
     } else {
@@ -398,7 +565,25 @@ async fn confirm_close_action(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     action: String,
+    leaving_position: Option<ReadingPosition>,
 ) -> Result<()> {
+    if let Some(pos) = leaving_position
+        && (action == "save" || action == "discard")
+    {
+        let path = state
+            .canonical_path
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_else(|p| p.into_inner().clone());
+        let hash = state
+            .content_hash
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|h| h.into_inner().clone());
+        if let Ok(mut hist) = state.history.lock() {
+            let _ = hist.update_position(&path, Some(&hash), pos);
+        }
+    }
     match action.as_str() {
         "save" => {
             let engine = state.engine.clone();
@@ -510,6 +695,13 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
     let mut bookmarks = BookmarkStore::load_or_create(&paths.bookmarks_file)?;
     bookmarks.register_document(&launch.pdf_path, &initial_meta.content_hash)?;
 
+    let mut history = HistoryStore::load_or_create(&paths.history_file)?;
+    history.record_open_with_hash(
+        &launch.pdf_path,
+        initial_meta.title.clone(),
+        Some(initial_meta.content_hash.clone()),
+    )?;
+
     let (keybinds, initial_keybind_report) = KeybindManager::load_or_init(&paths.keybinds_file)?;
 
     let file_name = initial_meta.file_name.clone();
@@ -524,10 +716,13 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
         initial_keybind_report,
         dispatcher: Mutex::new(KeyDispatcher::default()),
         bookmarks: Mutex::new(bookmarks),
+        history: Mutex::new(history),
         settings,
+        has_explicit_page: launch.initial_page.is_some(),
         initial_page: launch.initial_page.unwrap_or(0),
         force_closing: AtomicBool::new(false),
         watchers: Mutex::new(None),
+        pdf_watcher_stop: Mutex::new(None),
     };
 
     // Move notifier into Tauri setup so the launcher receives readiness only once
@@ -557,33 +752,8 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
             let handles = WatcherHandles::new();
             let stop_flag = handles.stop_flag();
 
-            let app_pdf = app.handle().clone();
-            let app_pdf_err = app.handle().clone();
-            if let Err(err) = spawn_pdf_watcher(
-                pdf_path,
-                engine.clone(),
-                stop_flag.clone(),
-                move |outcome| {
-                    let state = app_pdf.state::<AppState>();
-                    if let Ok(mut guard) = state.content_hash.lock() {
-                        *guard = outcome.metadata.content_hash.clone();
-                    }
-                    if let Ok(mut store) = state.bookmarks.lock() {
-                        let path = state
-                            .canonical_path
-                            .lock()
-                            .map(|p| p.clone())
-                            .unwrap_or_else(|p| p.into_inner().clone());
-                        let _ = store.register_document(&path, &outcome.metadata.content_hash);
-                    }
-                    let _ = app_pdf.emit("pdf-reloaded", outcome);
-                },
-                move |msg| {
-                    let _ = app_pdf_err.emit("viewer-warning", msg);
-                },
-            ) {
-                log::warn!("PDF watcher disabled: {err}");
-            }
+            let state = app.state::<AppState>();
+            start_pdf_watcher_for_path(app.handle(), &state, pdf_path, engine.clone());
 
             let app_kb = app.handle().clone();
             if let Err(err) = spawn_keybind_watcher(
@@ -597,7 +767,6 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
                 log::warn!("Keybind watcher disabled: {err}");
             }
 
-            let state = app.state::<AppState>();
             if let Ok(mut guard) = state.watchers.lock() {
                 *guard = Some(handles);
             }
@@ -641,6 +810,9 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
             jump_bookmark,
             list_bookmarks,
             delete_bookmark,
+            list_history,
+            save_reading_position,
+            switch_document,
             toggle_fullscreen,
             request_close,
             confirm_close_action,
@@ -649,4 +821,57 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
         .map_err(|e| MobiError::Internal(format!("Tauri runtime error: {e}")))?;
 
     Ok(())
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pdf_watcher_stop.lock()
+            && let Some(flag) = guard.take()
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn start_pdf_watcher_for_path(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    pdf_path: PathBuf,
+    engine: PdfEngine,
+) {
+    let new_stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.pdf_watcher_stop.lock() {
+        if let Some(prev) = guard.take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+        *guard = Some(Arc::clone(&new_stop));
+    }
+
+    let app_pdf = app.clone();
+    let app_pdf_err = app.clone();
+    if let Err(err) = spawn_pdf_watcher(
+        pdf_path,
+        engine,
+        new_stop,
+        move |outcome| {
+            let st = app_pdf.state::<AppState>();
+            if let Ok(mut guard) = st.content_hash.lock() {
+                *guard = outcome.metadata.content_hash.clone();
+            }
+            if let Ok(mut store) = st.bookmarks.lock() {
+                let path = st
+                    .canonical_path
+                    .lock()
+                    .map(|p| p.clone())
+                    .unwrap_or_else(|p| p.into_inner().clone());
+                let _ = store.register_document(&path, &outcome.metadata.content_hash);
+            }
+            let _ = app_pdf.emit("pdf-reloaded", outcome);
+        },
+        move |msg| {
+            let _ = app_pdf_err.emit("viewer-warning", msg);
+        },
+    ) {
+        log::warn!("PDF watcher disabled: {err}");
+    }
 }

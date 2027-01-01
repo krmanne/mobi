@@ -9,6 +9,7 @@ pub struct AppPaths {
     pub keybinds_file: PathBuf,
     pub data_dir: PathBuf,
     pub bookmarks_file: PathBuf,
+    pub history_file: PathBuf,
 }
 
 impl AppPaths {
@@ -37,6 +38,7 @@ impl AppPaths {
             keybinds_file: config_dir.join("keybinds.conf"),
             config_dir,
             bookmarks_file: data_dir.join("bookmarks.json"),
+            history_file: data_dir.join("history.json"),
             data_dir,
         })
     }
@@ -49,6 +51,7 @@ impl AppPaths {
             keybinds_file: config_dir.join("keybinds.conf"),
             config_dir,
             bookmarks_file: data_dir.join("bookmarks.json"),
+            history_file: data_dir.join("history.json"),
             data_dir,
         }
     }
