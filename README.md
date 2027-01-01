@@ -1,6 +1,12 @@
-# mobi
+<p align="center">
+  <img src="./icons/icon.png" alt="Project Banner" width="800">
+</p>
 
-`mobi` is a lightweight, keyboard-driven desktop PDF viewer written in Rust. It uses **Tauri 2** with the system WebKitGTK WebView, `poppler-glib` through `poppler-rs`, and `cairo-rs` for PDF rendering and annotation/outline extraction. A minimal TypeScript frontend provides virtualized canvas display and pointer interaction.
+<h1 align="center">Mobi</h1>
+
+<p>
+A lightweight, keyboard-driven desktop PDF viewer written in Rust. It uses **Tauri 2** with the system WebKitGTK WebView, `poppler-glib` through `poppler-rs`, and `cairo-rs` for PDF rendering and annotation/outline extraction. A minimal TypeScript frontend provides virtualized canvas display and pointer interaction.
+</p>
 
 ## Table of Contents
 
