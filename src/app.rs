@@ -6,6 +6,7 @@ use serde::Serialize;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use crate::bookmarks::{BookmarkEntryDto, BookmarkPosition, BookmarkStore};
+use crate::cache::DiskCache;
 use crate::cli::{LaunchConfig, validate_pdf_path};
 use crate::config::{AppPaths, AppSettings};
 use crate::detach::StartupNotifier;
@@ -17,7 +18,10 @@ use crate::keybinds::{
 };
 use crate::links::{PageLinksDto, generate_hint_labels, open_external_url};
 use crate::pdf::annotations::{HighlightDto, TopDownRect};
-use crate::pdf::{DocumentMetadata, DocumentOutline, PageTextLayout, PdfEngine, ReloadOutcome};
+use crate::pdf::{
+    DocumentMetadata, DocumentOutline, LAZY_SCAN_PAGE_THRESHOLD, PageSize, PageTextLayout,
+    PdfEngine, ReloadOutcome, TileRect,
+};
 use crate::watcher::{WatcherHandles, spawn_keybind_watcher, spawn_pdf_watcher};
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,18 +78,125 @@ fn report_frontend_error(message: String) {
     log::error!("frontend: {message}");
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PageSizesUpdatePayload {
+    pub generation: u64,
+    pub page_sizes: Vec<PageSize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HighlightsUpdatePayload {
+    pub generation: u64,
+    pub highlights: Vec<HighlightDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocumentIdentityPayload {
+    pub generation: u64,
+    pub content_hash: String,
+    pub bookmarks: Vec<BookmarkEntryDto>,
+    pub initial_position: Option<ReadingPosition>,
+    pub history: Vec<HistoryEntry>,
+}
+
+fn spawn_deferred_hash_reconcile(
+    app: &tauri::AppHandle,
+    engine: &PdfEngine,
+    title: Option<String>,
+) {
+    let app_hash = app.clone();
+    engine.ensure_content_hash_async(move |doc_gen, hash| {
+        let st = app_hash.state::<AppState>();
+        if st.engine.doc_generation() != doc_gen {
+            return;
+        }
+        if let Ok(mut guard) = st.content_hash.lock() {
+            *guard = hash.clone();
+        }
+        let cur_path = st
+            .canonical_path
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_else(|p| p.into_inner().clone());
+        let bookmarks = if let Ok(mut store) = st.bookmarks.lock() {
+            let _ = store.register_document(&cur_path, &hash);
+            store.list_bookmarks(&cur_path, &hash)
+        } else {
+            Vec::new()
+        };
+        let (history, recovered_pos) = if let Ok(mut hist) = st.history.lock() {
+            let _ = hist.record_open_with_hash(&cur_path, title.clone(), Some(hash.clone()));
+            let pos = hist.get_position(&cur_path, Some(&hash));
+            (hist.entries().to_vec(), pos)
+        } else {
+            (Vec::new(), None)
+        };
+        let _ = app_hash.emit(
+            "document-identity-updated",
+            DocumentIdentityPayload {
+                generation: doc_gen,
+                content_hash: hash,
+                bookmarks,
+                initial_position: recovered_pos,
+                history,
+            },
+        );
+    });
+}
+
+fn spawn_deferred_document_scans(
+    app: &tauri::AppHandle,
+    engine: &PdfEngine,
+    metadata: &mut DocumentMetadata,
+    focus_page: usize,
+    defer_highlights: bool,
+) {
+    if metadata.content_hash.is_empty() {
+        spawn_deferred_hash_reconcile(app, engine, metadata.title.clone());
+    }
+    if !metadata.sizes_exact && metadata.page_count > 0 {
+        if focus_page > 0
+            && focus_page < metadata.page_sizes.len()
+            && let Ok(exact_focus) = engine.ensure_page_size(focus_page)
+        {
+            metadata.page_sizes[focus_page] = exact_focus;
+        }
+        let app_sizes = app.clone();
+        let _ = engine.collect_all_page_sizes_async(focus_page, move |doc_gen, page_sizes| {
+            let _ = app_sizes.emit(
+                "page-sizes-updated",
+                PageSizesUpdatePayload {
+                    generation: doc_gen,
+                    page_sizes,
+                },
+            );
+        });
+    }
+
+    if defer_highlights {
+        let app_hl = app.clone();
+        let _ = engine.list_highlights_async(move |doc_gen, _seq, highlights| {
+            let _ = app_hl.emit(
+                "highlights-updated",
+                HighlightsUpdatePayload {
+                    generation: doc_gen,
+                    highlights,
+                },
+            );
+        });
+    }
+
+    let _ = engine.start_search_index_async(None::<fn(u64)>);
+}
+
 #[tauri::command]
 fn init_viewer(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<InitialViewerPayload> {
-    let metadata = state.engine.metadata()?;
+    let mut metadata = state.engine.metadata()?;
     let (outline, needs_auto_outline) = state.engine.native_outline_or_defer()?;
     if needs_auto_outline {
         let app_handle = app.clone();
-        let engine_for_outline = state.engine.clone();
-        let expected_gen = metadata.generation;
         let _ = state.engine.detect_auto_outline_async(move |auto_outline| {
-            if engine_for_outline.doc_generation() == expected_gen {
-                let _ = app_handle.emit("outline-updated", auto_outline);
-            }
+            let _ = app_handle.emit("outline-updated", auto_outline);
         });
     }
 
@@ -109,7 +220,6 @@ fn init_viewer(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Resu
     let initial_page = state
         .initial_page
         .min(metadata.page_count.saturating_sub(1));
-    let highlights = state.engine.list_highlights()?;
     let current_path = state
         .canonical_path
         .lock()
@@ -127,6 +237,34 @@ fn init_viewer(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Resu
             (h.entries().to_vec(), pos)
         })
         .unwrap_or_default();
+
+    let focus_page = if state.has_explicit_page {
+        initial_page
+    } else {
+        saved_pos
+            .as_ref()
+            .map(|p| p.page)
+            .unwrap_or(initial_page)
+            .min(metadata.page_count.saturating_sub(1))
+    };
+
+    let cached_hl = state.engine.cached_highlights_fast();
+    let defer_highlights = cached_hl.is_none() && metadata.page_count > LAZY_SCAN_PAGE_THRESHOLD;
+    let highlights = if let Some(h) = cached_hl {
+        h
+    } else if defer_highlights {
+        Vec::new()
+    } else {
+        state.engine.list_highlights()?
+    };
+
+    spawn_deferred_document_scans(
+        &app,
+        &state.engine,
+        &mut metadata,
+        focus_page,
+        defer_highlights,
+    );
 
     Ok(InitialViewerPayload {
         metadata,
@@ -160,6 +298,20 @@ fn set_render_focus(
     render_gen: u64,
 ) {
     state.engine.set_render_focus(page_index, scale, render_gen);
+}
+
+#[tauri::command]
+fn get_closest_cached_scale(
+    state: tauri::State<'_, AppState>,
+    doc_gen: u64,
+    page_index: usize,
+    scale: f64,
+    width_pt: f64,
+    height_pt: f64,
+) -> Option<f64> {
+    state
+        .engine
+        .closest_cached_scale(doc_gen, page_index, scale, width_pt, height_pt)
 }
 
 #[tauri::command]
@@ -472,7 +624,7 @@ async fn switch_document(
     let engine = state.engine.clone();
     let new_path = target.pdf_path.clone();
 
-    let outcome = tauri::async_runtime::spawn_blocking(move || engine.switch_document(new_path))
+    let mut outcome = tauri::async_runtime::spawn_blocking(move || engine.switch_document(new_path))
         .await
         .map_err(|e| MobiError::Internal(format!("switch document task failed: {e}")))??;
 
@@ -502,12 +654,32 @@ async fn switch_document(
         (Vec::new(), None)
     };
 
-    let highlights = {
+    let focus_page = initial_position
+        .as_ref()
+        .map(|p| p.page)
+        .unwrap_or(0)
+        .min(outcome.metadata.page_count.saturating_sub(1));
+    let cached_hl = state.engine.cached_highlights_fast();
+    let defer_highlights =
+        cached_hl.is_none() && outcome.metadata.page_count > LAZY_SCAN_PAGE_THRESHOLD;
+    let highlights = if let Some(h) = cached_hl {
+        h
+    } else if defer_highlights {
+        Vec::new()
+    } else {
         let eng = state.engine.clone();
         tauri::async_runtime::spawn_blocking(move || eng.list_highlights())
             .await
             .map_err(|e| MobiError::Internal(format!("list highlights failed: {e}")))??
     };
+
+    spawn_deferred_document_scans(
+        &app,
+        &state.engine,
+        &mut outcome.metadata,
+        focus_page,
+        defer_highlights,
+    );
 
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_title(&format!("mobi — {}", outcome.metadata.file_name));
@@ -693,24 +865,38 @@ pub fn run(launch: LaunchConfig) -> Result<()> {
 }
 
 fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()> {
-    let settings = AppSettings::default();
     let paths = AppPaths::resolve_and_ensure()?;
+    let settings = AppSettings::load_or_default(&paths.settings_file);
+    let disk_cache = Some(DiskCache::open(
+        paths.cache_dir.clone(),
+        settings.persistent_cache_enabled,
+        settings.persistent_cache_max_documents,
+        settings.persistent_cache_max_bytes,
+    ));
 
-    let engine = PdfEngine::open_with_budget(
+    let engine = PdfEngine::open_with_options(
         &launch.pdf_path,
         settings.render_cache_pages,
         settings.render_cache_max_bytes,
+        disk_cache,
     )?;
     let initial_meta = engine.metadata()?;
 
     let mut bookmarks = BookmarkStore::load_or_create(&paths.bookmarks_file)?;
-    bookmarks.register_document(&launch.pdf_path, &initial_meta.content_hash)?;
+    if !initial_meta.content_hash.is_empty() {
+        bookmarks.register_document(&launch.pdf_path, &initial_meta.content_hash)?;
+    }
 
     let mut history = HistoryStore::load_or_create(&paths.history_file)?;
+    let initial_hash_opt = if initial_meta.content_hash.is_empty() {
+        None
+    } else {
+        Some(initial_meta.content_hash.clone())
+    };
     history.record_open_with_hash(
         &launch.pdf_path,
         initial_meta.title.clone(),
-        Some(initial_meta.content_hash.clone()),
+        initial_hash_opt,
     )?;
 
     let (keybinds, initial_keybind_report) = KeybindManager::load_or_init(&paths.keybinds_file)?;
@@ -747,8 +933,7 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
     tauri::Builder::default()
         .manage(app_state)
         .register_asynchronous_uri_scheme_protocol("mobipage", |ctx, request, responder| {
-            let Some((doc_gen, page_index, scale, width_pt, height_pt, render_gen, priority)) =
-                parse_mobipage_uri(request.uri().path())
+            let Some(req) = parse_mobipage_uri(request.uri().path(), request.uri().query())
             else {
                 let resp = tauri::http::Response::builder()
                     .status(tauri::http::StatusCode::BAD_REQUEST)
@@ -757,17 +942,50 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
                 responder.respond(resp);
                 return;
             };
-
-            let engine = ctx.app_handle().state::<AppState>().engine.clone();
-            if priority == 0 && (doc_gen == 0 || doc_gen == engine.doc_generation()) {
-                engine.set_render_focus(page_index, scale, render_gen);
-            }
-            engine.render_page_bmp_async(
+            let MobipageRequest {
                 doc_gen,
                 page_index,
                 scale,
                 width_pt,
                 height_pt,
+                tile,
+                render_gen,
+                priority,
+                cached_only,
+            } = req;
+
+            let engine = ctx.app_handle().state::<AppState>().engine.clone();
+            if cached_only {
+                if let Some(bmp) = engine
+                    .get_cached_bmp_only(doc_gen, page_index, scale, width_pt, height_pt)
+                {
+                    let bytes = Arc::unwrap_or_clone(bmp.bytes);
+                    let resp = tauri::http::Response::builder()
+                        .status(tauri::http::StatusCode::OK)
+                        .header(tauri::http::header::CONTENT_TYPE, "image/bmp")
+                        .header(tauri::http::header::CACHE_CONTROL, "no-store")
+                        .body(bytes)
+                        .unwrap_or_default();
+                    responder.respond(resp);
+                } else {
+                    let resp = tauri::http::Response::builder()
+                        .status(tauri::http::StatusCode::CONFLICT)
+                        .body(Vec::new())
+                        .unwrap_or_default();
+                    responder.respond(resp);
+                }
+                return;
+            }
+            if priority == 0 && (doc_gen == 0 || doc_gen == engine.doc_generation()) {
+                engine.set_render_focus(page_index, scale, render_gen);
+            }
+            engine.render_page_bmp_tile_async(
+                doc_gen,
+                page_index,
+                scale,
+                width_pt,
+                height_pt,
+                tile,
                 render_gen,
                 priority,
                 move |res| match res {
@@ -857,6 +1075,7 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
             report_frontend_error,
             bump_render_generation,
             set_render_focus,
+            get_closest_cached_scale,
             render_page,
             get_page_text_layout,
             get_page_links,
@@ -885,20 +1104,76 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
     Ok(())
 }
 
-fn parse_mobipage_uri(path: &str) -> Option<(u64, usize, f64, f64, f64, u64, u8)> {
-    // Expected path: /p/<doc_gen>/<page_index>/<scale_micros>/<w_pt_milli>/<h_pt_milli>/<render_gen>/<priority>
+struct MobipageRequest {
+    doc_gen: u64,
+    page_index: usize,
+    scale: f64,
+    width_pt: f64,
+    height_pt: f64,
+    tile: Option<TileRect>,
+    render_gen: u64,
+    priority: u8,
+    cached_only: bool,
+}
+
+fn parse_mobipage_uri(path: &str, query: Option<&str>) -> Option<MobipageRequest> {
+    // Full page: /p/<doc_gen>/<page_index>/<scale_micros>/<w_pt_milli>/<h_pt_milli>/<render_gen>/<priority>
+    // Tile:      /t/<doc_gen>/<page_index>/<scale_micros>/<w_pt_milli>/<h_pt_milli>/<tx>/<ty>/<tw>/<th >/<render_gen>/<priority>
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if parts.len() != 8 || parts[0] != "p" {
-        return None;
+    let cached_only = query.is_some_and(|q| q.split('&').any(|kv| kv == "cached_only=1"));
+
+    if parts.len() == 8 && parts[0] == "p" {
+        let doc_gen = parts[1].parse::<u64>().ok()?;
+        let page_index = parts[2].parse::<usize>().ok()?;
+        let scale = (parts[3].parse::<u64>().ok()? as f64) / 1_000_000.0;
+        let width_pt = (parts[4].parse::<u64>().ok()? as f64) / 1_000.0;
+        let height_pt = (parts[5].parse::<u64>().ok()? as f64) / 1_000.0;
+        let render_gen = parts[6].parse::<u64>().ok()?;
+        let priority = parts[7].parse::<u8>().ok()?;
+        return Some(MobipageRequest {
+            doc_gen,
+            page_index,
+            scale,
+            width_pt,
+            height_pt,
+            tile: None,
+            render_gen,
+            priority,
+            cached_only,
+        });
     }
-    let doc_gen = parts[1].parse::<u64>().ok()?;
-    let page_index = parts[2].parse::<usize>().ok()?;
-    let scale = (parts[3].parse::<u64>().ok()? as f64) / 1_000_000.0;
-    let width_pt = (parts[4].parse::<u64>().ok()? as f64) / 1_000.0;
-    let height_pt = (parts[5].parse::<u64>().ok()? as f64) / 1_000.0;
-    let render_gen = parts[6].parse::<u64>().ok()?;
-    let priority = parts[7].parse::<u8>().ok()?;
-    Some((doc_gen, page_index, scale, width_pt, height_pt, render_gen, priority))
+
+    if parts.len() == 12 && parts[0] == "t" {
+        let doc_gen = parts[1].parse::<u64>().ok()?;
+        let page_index = parts[2].parse::<usize>().ok()?;
+        let scale = (parts[3].parse::<u64>().ok()? as f64) / 1_000_000.0;
+        let width_pt = (parts[4].parse::<u64>().ok()? as f64) / 1_000.0;
+        let height_pt = (parts[5].parse::<u64>().ok()? as f64) / 1_000.0;
+        let x_px = parts[6].parse::<u32>().ok()?;
+        let y_px = parts[7].parse::<u32>().ok()?;
+        let w_px = parts[8].parse::<u32>().ok()?;
+        let h_px = parts[9].parse::<u32>().ok()?;
+        let render_gen = parts[10].parse::<u64>().ok()?;
+        let priority = parts[11].parse::<u8>().ok()?;
+        return Some(MobipageRequest {
+            doc_gen,
+            page_index,
+            scale,
+            width_pt,
+            height_pt,
+            tile: Some(TileRect {
+                x_px,
+                y_px,
+                w_px,
+                h_px,
+            }),
+            render_gen,
+            priority,
+            cached_only,
+        });
+    }
+
+    None
 }
 
 impl Drop for AppState {
@@ -929,7 +1204,7 @@ fn start_pdf_watcher_for_path(
     let app_pdf_err = app.clone();
     if let Err(err) = spawn_pdf_watcher(
         pdf_path,
-        engine,
+        engine.clone(),
         new_stop,
         move |outcome| {
             let st = app_pdf.state::<AppState>();
@@ -944,7 +1219,28 @@ fn start_pdf_watcher_for_path(
                     .unwrap_or_else(|p| p.into_inner().clone());
                 let _ = store.register_document(&path, &outcome.metadata.content_hash);
             }
+            let needs_sizes = !outcome.metadata.sizes_exact && outcome.metadata.page_count > 0;
+            let needs_hash = outcome.metadata.content_hash.is_empty();
+            let title = outcome.metadata.title.clone();
+            let reload_gen = outcome.metadata.generation;
             let _ = app_pdf.emit("pdf-reloaded", outcome);
+            if needs_hash {
+                spawn_deferred_hash_reconcile(&app_pdf, &engine, title);
+            }
+            if needs_sizes {
+                let app_sizes = app_pdf.clone();
+                let _ = engine.collect_all_page_sizes_async(0, move |doc_gen, page_sizes| {
+                    if doc_gen == reload_gen {
+                        let _ = app_sizes.emit(
+                            "page-sizes-updated",
+                            PageSizesUpdatePayload {
+                                generation: doc_gen,
+                                page_sizes,
+                            },
+                        );
+                    }
+                });
+            }
         },
         move |msg| {
             let _ = app_pdf_err.emit("viewer-warning", msg);

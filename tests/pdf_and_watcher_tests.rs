@@ -462,3 +462,302 @@ fn center_out_progressive_scheduler_caches_around_focus_and_recenters_on_jump() 
     });
     assert!(rx.recv_timeout(Duration::from_millis(500)).unwrap().is_ok());
 }
+
+fn build_mixed_size_pdf(page_count: usize) -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    let catalog_id = Ref::new(1);
+    let pages_id = Ref::new(2);
+    let font_id = Ref::new(3);
+    pdf.catalog(catalog_id).pages(pages_id);
+    pdf.type1_font(font_id).base_font(Name(b"Helvetica"));
+
+    let mut page_refs = Vec::new();
+    let mut next_id = 10i32;
+    for i in 0..page_count {
+        let page_id = Ref::new(next_id);
+        let content_id = Ref::new(next_id + 1);
+        next_id += 2;
+        page_refs.push(page_id);
+
+        let (w, h) = match i % 3 {
+            0 => (595.0, 842.0),
+            1 => (842.0, 595.0),
+            _ => (720.0, 1200.0),
+        };
+        let mut page = pdf.page(page_id);
+        page.media_box(Rect::new(0.0, 0.0, w, h));
+        page.parent(pages_id);
+        page.contents(content_id);
+        page.resources().fonts().pair(Name(b"F1"), font_id);
+        page.finish();
+
+        let mut content = Content::new();
+        content.begin_text();
+        content.set_font(Name(b"F1"), 12.0);
+        content.next_line(40.0, h - 60.0);
+        content.show(Str(format!("Mixed page {}", i + 1).as_bytes()));
+        content.end_text();
+        pdf.stream(content_id, &content.finish());
+    }
+    let mut pages = pdf.pages(pages_id);
+    pages.kids(page_refs.iter().copied());
+    pages.count(page_count as i32);
+    pages.finish();
+    pdf.finish()
+}
+
+#[test]
+fn lazy_page_sizes_complete_heterogeneous_document_in_background() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("mixed_24p.pdf");
+    std::fs::write(&pdf_path, build_mixed_size_pdf(24)).unwrap();
+
+    let engine = PdfEngine::open(&pdf_path, 32).unwrap();
+    let initial_meta = engine.metadata().unwrap();
+    assert_eq!(initial_meta.page_count, 24);
+    assert!(!initial_meta.sizes_exact);
+
+    // Individual page size query upgrades just the requested page synchronously.
+    let exact_p5 = engine.ensure_page_size(5).unwrap();
+    assert!((exact_p5.width - 720.0).abs() < 0.5);
+    assert!((exact_p5.height - 1200.0).abs() < 0.5);
+
+    let (tx, rx) = mpsc::channel();
+    engine
+        .collect_all_page_sizes_async(5, move |doc_gen, sizes| {
+            let _ = tx.send((doc_gen, sizes));
+        })
+        .unwrap();
+
+    let (doc_gen, full_sizes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(doc_gen, initial_meta.generation);
+    assert_eq!(full_sizes.len(), 24);
+    assert!((full_sizes[0].width - 595.0).abs() < 0.5);
+    assert!((full_sizes[1].width - 842.0).abs() < 0.5);
+    assert!((full_sizes[2].width - 720.0).abs() < 0.5);
+    assert!(engine.are_page_sizes_exact());
+    assert!(engine.metadata().unwrap().sizes_exact);
+}
+
+#[test]
+fn deferred_highlight_scan_respects_concurrent_unsaved_highlights() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("highlights_20p.pdf");
+    std::fs::write(&pdf_path, build_sample_pdf(false, 20, "HighlightScan")).unwrap();
+
+    let engine = PdfEngine::open(&pdf_path, 32).unwrap();
+    let seq_before = engine.highlight_seq();
+
+    // Mutate highlights before a background scan using an older sequence can deliver.
+    let rects = vec![mobi::pdf::TopDownRect {
+        x1: 72.0,
+        y1: 140.0,
+        x2: 240.0,
+        y2: 160.0,
+    }];
+    assert!(
+        engine
+            .add_highlight(0, rects, "Section".into(), HighlightColor::Yellow)
+            .unwrap()
+    );
+    assert!(engine.highlight_seq() > seq_before);
+    assert!(engine.has_unsaved_changes());
+
+    // Async scan when unsaved changes exist must not fire stale empty results.
+    let (tx, rx) = mpsc::channel();
+    engine
+        .list_highlights_async(move |_gen, _seq, h| {
+            let _ = tx.send(h);
+        })
+        .unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+    // Synchronous listing reflects the unsaved highlight accurately.
+    let current = engine.list_highlights().unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].page, 0);
+}
+
+#[test]
+fn closest_resolution_cache_fallback_prefers_nearest_without_masking_exact_hit() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("closest_res.pdf");
+    std::fs::write(&pdf_path, build_sample_pdf(false, 4, "ClosestRes")).unwrap();
+
+    let engine = PdfEngine::open(&pdf_path, 32).unwrap();
+    let meta = engine.metadata().unwrap();
+    let sz = &meta.page_sizes[0];
+
+    // Before rendering page 0, neither exact nor fallback exists.
+    assert!(
+        engine
+            .closest_cached_scale(meta.generation, 0, 2.0, sz.width, sz.height)
+            .is_none()
+    );
+
+    // Populate BMP cache at 1.0x and 2.5x.
+    for (gen_id, s) in [(1u64, 1.0), (2u64, 2.5)] {
+        let (tx, rx) = mpsc::channel();
+        engine.render_page_bmp_async(meta.generation, 0, s, sz.width, sz.height, gen_id, 0, move |r| {
+            let _ = tx.send(r);
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
+    }
+
+    // Exact scale 2.5x returns None (no fallback needed because /p/ hits immediately).
+    assert!(
+        engine
+            .closest_cached_scale(meta.generation, 0, 2.5, sz.width, sz.height)
+            .is_none()
+    );
+
+    // Querying uncached 2.2x should select closest cached resolution (~2.5x over 1.0x).
+    let fallback = engine
+        .closest_cached_scale(meta.generation, 0, 2.2, sz.width, sz.height)
+        .expect("expected closest cached scale fallback");
+    assert!((fallback - 2.5).abs() < 0.02);
+
+    // Synchronous cache-only BMP lookup works cleanly for the fallback scale.
+    assert!(
+        engine
+            .get_cached_bmp_only(meta.generation, 0, fallback, sz.width, sz.height)
+            .is_some()
+    );
+}
+
+#[test]
+fn deferred_sha256_completes_in_background_for_large_files() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("deferred_hash.pdf");
+    // Build a PDF > 512 KiB so read_and_validate_pdf_bytes_fast defers synchronous hashing.
+    let big_body = "DeferredHashToken ".repeat(120);
+    let pdf_bytes = build_sample_pdf(false, 260, &big_body);
+    assert!(pdf_bytes.len() > mobi::pdf::DEFERRED_SHA256_THRESHOLD_BYTES);
+    std::fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    let engine = PdfEngine::open(&pdf_path, 16).unwrap();
+    let initial_meta = engine.metadata().unwrap();
+    // Critical path skipped synchronous hashing on >512 KiB payload.
+    assert!(initial_meta.content_hash.is_empty());
+
+    let (tx, rx) = mpsc::channel();
+    engine.ensure_content_hash_async(move |doc_gen, hash| {
+        let _ = tx.send((doc_gen, hash));
+    });
+    let (gen_id, async_hash) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(gen_id, initial_meta.generation);
+    assert_eq!(async_hash.len(), 64);
+
+    let expected_hash = mobi::bookmarks::compute_file_sha256(&pdf_path).unwrap();
+    assert_eq!(async_hash, expected_hash);
+    assert_eq!(engine.content_hash(), expected_hash);
+}
+
+#[test]
+fn tiled_rendering_caches_subregions_of_giant_pages_within_budget() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("giant_2p.pdf");
+
+    // 1800x2600 pt @ 2.0x = 3600x5200 px (71.4 MiB full bitmap -> exceeds 48 MiB budget).
+    let mut pdf = Pdf::new();
+    let catalog_id = Ref::new(1);
+    let pages_id = Ref::new(2);
+    let font_id = Ref::new(3);
+    pdf.catalog(catalog_id).pages(pages_id);
+    pdf.type1_font(font_id).base_font(Name(b"Helvetica"));
+    let mut page_refs = Vec::new();
+    let mut next_id = 10i32;
+    for i in 0..2 {
+        let pid = Ref::new(next_id);
+        let cid = Ref::new(next_id + 1);
+        next_id += 2;
+        page_refs.push(pid);
+        let mut page = pdf.page(pid);
+        page.media_box(Rect::new(0.0, 0.0, 1800.0, 2600.0));
+        page.parent(pages_id);
+        page.contents(cid);
+        page.resources().fonts().pair(Name(b"F1"), font_id);
+        page.finish();
+
+        let mut c = Content::new();
+        c.begin_text();
+        c.set_font(Name(b"F1"), 24.0);
+        c.next_line(120.0, 2400.0);
+        c.show(Str(format!("Giant Page {}", i + 1).as_bytes()));
+        c.end_text();
+        pdf.stream(cid, &c.finish());
+    }
+    let mut pages = pdf.pages(pages_id);
+    pages.kids(page_refs);
+    pages.count(2);
+    pages.finish();
+    std::fs::write(&pdf_path, pdf.finish()).unwrap();
+
+    let engine = PdfEngine::open_with_budget(&pdf_path, 64, 48 * 1024 * 1024).unwrap();
+    let meta = engine.metadata().unwrap();
+    let sz = &meta.page_sizes[0];
+    let t0 = mobi::pdf::TileRect {
+        x_px: 0,
+        y_px: 0,
+        w_px: mobi::pdf::TILE_SIZE_PX,
+        h_px: mobi::pdf::TILE_SIZE_PX,
+    };
+    let t1 = mobi::pdf::TileRect {
+        x_px: mobi::pdf::TILE_SIZE_PX,
+        y_px: 0,
+        w_px: mobi::pdf::TILE_SIZE_PX,
+        h_px: mobi::pdf::TILE_SIZE_PX,
+    };
+
+    let (tx0, rx0) = mpsc::channel();
+    engine.render_page_bmp_tile_async(meta.generation, 0, 2.0, sz.width, sz.height, Some(t0), 1, 0, move |r| {
+        let _ = tx0.send(r);
+    });
+    let (tx1, rx1) = mpsc::channel();
+    engine.render_page_bmp_tile_async(meta.generation, 0, 2.0, sz.width, sz.height, Some(t1), 1, 0, move |r| {
+        let _ = tx1.send(r);
+    });
+
+    let bmp0 = rx0.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    let bmp1 = rx1.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    assert_eq!(bmp0.width, mobi::pdf::TILE_SIZE_PX);
+    assert_eq!(bmp1.width, mobi::pdf::TILE_SIZE_PX);
+    assert!(engine.is_tile_cached(0, 2.0, sz.width, sz.height, t0));
+    assert!(engine.is_tile_cached(0, 2.0, sz.width, sz.height, t1));
+    assert!(engine.cache_bytes() > 0 && engine.cache_bytes() < 16 * 1024 * 1024);
+}
+
+#[test]
+fn flat_text_search_index_normalizes_hyphenation_and_searches_incrementally() {
+    assert_eq!(
+        mobi::pdf::normalize_page_text("Fast algo-\nrithm   engine\nline"),
+        "fast algorithm engine line"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("search_index_65p.pdf");
+    std::fs::write(&pdf_path, build_sample_pdf(false, 65, "SearchNeedle")).unwrap();
+
+    let engine = PdfEngine::open(&pdf_path, 16).unwrap();
+
+    // Even before background indexing finishes, active-page fallback finds hits on page 40.
+    let early = engine.search_text("Section SearchNeedle", 40, 5).unwrap();
+    assert!(!early.is_empty());
+    assert_eq!(early[0].page, 40);
+
+    // Run full background chunked indexing and verify full-document search works.
+    let (tx, rx) = mpsc::channel();
+    engine
+        .start_search_index_async(Some(move |doc_gen| {
+            let _ = tx.send(doc_gen);
+        }))
+        .unwrap();
+    let indexed_gen = rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert_eq!(indexed_gen, engine.doc_generation());
+    assert!(engine.is_search_index_complete());
+
+    let matches = engine.search_text("60 section searchneedle", 0, 10).unwrap();
+    assert!(matches.iter().any(|m| m.page == 59));
+    let m59 = matches.iter().find(|m| m.page == 59).unwrap();
+    assert!(!m59.rects.is_empty());
+}

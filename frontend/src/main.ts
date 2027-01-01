@@ -9,9 +9,28 @@ interface DocumentMetadata {
   title: string | null;
   page_count: number;
   page_sizes: PageSize[];
+  sizes_exact?: boolean;
   content_hash: string;
   generation: number;
   has_unsaved_changes: boolean;
+}
+
+interface PageSizesUpdatePayload {
+  generation: number;
+  page_sizes: PageSize[];
+}
+
+interface HighlightsUpdatePayload {
+  generation: number;
+  highlights: HighlightDto[];
+}
+
+interface DocumentIdentityPayload {
+  generation: number;
+  content_hash: string;
+  bookmarks: BookmarkEntryDto[];
+  initial_position: ReadingPositionDto | null;
+  history: HistoryEntryDto[];
 }
 
 interface OutlineNode {
@@ -218,6 +237,9 @@ const { listen } = window.__TAURI__.event;
 const CONTAINER_TOP_PAD = 18;
 const CONTAINER_SIDE_PAD = 24;
 const PAGE_GAP = 14;
+const TILED_RENDER_BYTE_THRESHOLD = 12 * 1024 * 1024;
+const TILE_SIZE_PX = 1024;
+const MAX_RASTER_DIM_PX = 32768;
 
 type FitMode = "none" | "width" | "height";
 
@@ -226,6 +248,9 @@ interface PageSlotState {
   element: HTMLDivElement;
   canvas: HTMLImageElement | null;
   pendingImg: HTMLImageElement | null;
+  tileLayer: HTMLDivElement | null;
+  tiledKey: string;
+  tilesRequested: Set<string>;
   activeRenderPromise: Promise<void> | null;
   textLayer: HTMLDivElement | null;
   linkLayer: HTMLDivElement | null;
@@ -387,12 +412,30 @@ class MobiViewer {
   private highlights: HighlightDto[] = [];
   private history: HistoryEntryDto[] = [];
 
-  private slots: PageSlotState[] = [];
-  private pageOffsets: number[] = [];
-  private pageHeights: number[] = [];
+  private mountedSlots = new Map<number, PageSlotState>();
+  private recycledSlotEls: HTMLDivElement[] = [];
+  private mountedWinStart = -1;
+  private mountedWinEnd = -1;
+  private topSpacer: HTMLDivElement = (() => {
+    const d = document.createElement("div");
+    d.style.width = "1px";
+    d.style.flexShrink = "0";
+    d.style.display = "none";
+    return d;
+  })();
+  private bottomSpacer: HTMLDivElement = (() => {
+    const d = document.createElement("div");
+    d.style.width = "1px";
+    d.style.flexShrink = "0";
+    d.style.display = "none";
+    return d;
+  })();
+  private pageOffsets: Float64Array = new Float64Array(0);
+  private pageHeights: Float64Array = new Float64Array(0);
+  private maxPageWidthPt = 612;
   private singleBindingMap = new Map<string, ResolvedAction>();
 
-  private observer: IntersectionObserver | null = null;
+  private scrollRenderRafId: number | null = null;
   private zoom = 1.0;
   private fitMode: FitMode = "none";
   private inverted = false;
@@ -405,18 +448,33 @@ class MobiViewer {
   private sequenceActive = false;
   private toastTimer: number | null = null;
   private zoomRafId: number | null = null;
+  private tileScrollRafId: number | null = null;
   private closePromptOpen = false;
   private currentPage = 0;
   private lastAnchor = { page: 0, y_ratio: 0, x_ratio: 0 };
+  private hasExplicitPage = false;
+  private userNavigated = false;
   private initialized = false;
   private positionSaveTimer: number | null = null;
   private lastFocusKey = "";
+  private textLayoutCache = new Map<number, PageTextLayout>();
+  private textHoverTimer: number | null = null;
+  private textHoverPage: number | null = null;
+  private pendingSelectionDrag: {
+    pageIndex: number;
+    startX: number;
+    startY: number;
+    endX: number;
+    endY: number;
+  } | null = null;
 
   async init(): Promise<void> {
     const payload = await invoke<InitialViewerPayload>("init_viewer");
     this.metadata = payload.metadata;
     this.outline = payload.outline;
     this.settings = payload.settings;
+    this.hasExplicitPage = payload.has_explicit_page;
+    this.userNavigated = false;
     this.bookmarks = payload.bookmarks ?? [];
     this.highlights = payload.highlights ?? [];
     this.history = payload.history ?? [];
@@ -537,10 +595,25 @@ class MobiViewer {
       if (this.linkHints.isActive()) {
         this.cancelLinkHintMode();
       }
+      if (this.textHoverTimer !== null) {
+        window.clearTimeout(this.textHoverTimer);
+        this.textHoverTimer = null;
+        this.textHoverPage = null;
+      }
       this.hideLinkTooltip();
       this.updateCurrentPageFromScroll();
+      if (this.initialized) {
+        this.userNavigated = true;
+      }
       this.lastAnchor = this.capturePosition();
       this.scheduleSaveReadingPosition();
+      if (this.initialized && this.scrollRenderRafId === null) {
+        this.scrollRenderRafId = window.requestAnimationFrame(() => {
+          this.scrollRenderRafId = null;
+          this.renderVisibleAndAdjacent();
+        });
+      }
+      this.scheduleVisibleTileRefresh();
     }, { passive: true });
 
     document.addEventListener("visibilitychange", () => {
@@ -566,12 +639,68 @@ class MobiViewer {
       }
     });
 
+    this.pagesContainer.addEventListener("mousemove", (e) => {
+      if (this.pendingSelectionDrag && (e.buttons & 1) !== 0) {
+        this.pendingSelectionDrag.endX = e.clientX;
+        this.pendingSelectionDrag.endY = e.clientY;
+        return;
+      }
+      if ((e.buttons & 1) !== 0) return;
+
+      const slotEl = (e.target as HTMLElement | null)?.closest(".page-slot") as HTMLElement | null;
+      const pageIdx = slotEl?.dataset.page ? Number(slotEl.dataset.page) : null;
+      if (pageIdx === null || !Number.isFinite(pageIdx)) {
+        if (this.textHoverTimer !== null) {
+          window.clearTimeout(this.textHoverTimer);
+          this.textHoverTimer = null;
+          this.textHoverPage = null;
+        }
+        return;
+      }
+      const slot = this.mountedSlots.get(pageIdx);
+      if (!slot || slot.textLoaded || slot.textLoading) return;
+      if (this.textHoverPage === pageIdx && this.textHoverTimer !== null) return;
+
+      if (this.textHoverTimer !== null) {
+        window.clearTimeout(this.textHoverTimer);
+      }
+      this.textHoverPage = pageIdx;
+      this.textHoverTimer = window.setTimeout(() => {
+        this.textHoverTimer = null;
+        this.textHoverPage = null;
+        void this.ensureTextLayer(pageIdx);
+      }, 45);
+    }, { passive: true });
+
     this.pagesContainer.addEventListener("mousedown", (e) => {
       this.pointerDownPos = { x: e.clientX, y: e.clientY };
+      this.pendingSelectionDrag = null;
+      if (this.textHoverTimer !== null) {
+        window.clearTimeout(this.textHoverTimer);
+        this.textHoverTimer = null;
+        this.textHoverPage = null;
+      }
       const slotEl = (e.target as HTMLElement | null)?.closest(".page-slot") as HTMLElement | null;
       if (slotEl?.dataset.page) {
         const pageIdx = Number(slotEl.dataset.page);
+        const slot = this.mountedSlots.get(pageIdx);
+        if (e.button === 0 && slot && !slot.textLoaded) {
+          this.pendingSelectionDrag = {
+            pageIndex: pageIdx,
+            startX: e.clientX,
+            startY: e.clientY,
+            endX: e.clientX,
+            endY: e.clientY,
+          };
+        }
         void this.ensureTextLayer(pageIdx);
+      }
+    });
+
+    window.addEventListener("mouseup", (e) => {
+      if (this.pendingSelectionDrag && e.button === 0) {
+        this.pendingSelectionDrag.endX = e.clientX;
+        this.pendingSelectionDrag.endY = e.clientY;
       }
     });
 
@@ -589,6 +718,67 @@ class MobiViewer {
     void listen<DocumentOutline>("outline-updated", (ev) => {
       this.outline = ev.payload;
       this.renderOutline();
+    });
+
+    void listen<PageSizesUpdatePayload>("page-sizes-updated", (ev) => {
+      this.applyPageSizesUpdate(ev.payload);
+    });
+
+    void listen<HighlightsUpdatePayload>("highlights-updated", (ev) => {
+      if (
+        ev.payload.generation !== this.metadata.generation ||
+        this.metadata.has_unsaved_changes
+      ) {
+        return;
+      }
+      this.highlights = ev.payload.highlights ?? [];
+      this.renderHighlightsSidebar();
+    });
+
+    void listen<DocumentIdentityPayload>("document-identity-updated", (ev) => {
+      const p = ev.payload;
+      if (p.generation !== this.metadata.generation) {
+        return;
+      }
+      this.metadata.content_hash = p.content_hash;
+      if (p.bookmarks && p.bookmarks.length > 0) {
+        this.bookmarks = p.bookmarks;
+        this.renderBookmarksSidebar();
+      }
+      if (p.history) {
+        this.history = p.history;
+        this.renderHistorySidebar();
+      }
+      if (
+        !this.hasExplicitPage &&
+        !this.userNavigated &&
+        this.currentPage === 0 &&
+        p.initial_position &&
+        p.initial_position.page > 0
+      ) {
+        const clamped = this.clampSavedPosition(p.initial_position);
+        this.fitMode = clamped.fit_mode ?? "none";
+        if (this.fitMode === "none" && Number.isFinite(clamped.zoom)) {
+          this.zoom = Math.min(
+            this.settings.max_zoom,
+            Math.max(this.settings.min_zoom, clamped.zoom),
+          );
+          this.recomputePageGeometry();
+          for (const slot of this.mountedSlots.values()) {
+            const sz = this.metadata.page_sizes[slot.index] ?? { width: 612, height: 792 };
+            slot.element.style.width = `${Math.round(sz.width * this.zoom)}px`;
+            slot.element.style.height = `${this.pageHeights[slot.index]}px`;
+          }
+        }
+        if (this.fitMode !== "none") {
+          this.applyFitMode(clamped);
+        } else {
+          this.scrollToPosition(clamped.page, clamped.y_ratio, clamped.x_ratio);
+        }
+        this.lastAnchor = clamped;
+        this.updateHud();
+        this.renderVisibleAndAdjacent();
+      }
     });
 
     void listen<KeybindReloadReport>("keybinds-reloaded", (ev) => {
@@ -802,90 +992,460 @@ class MobiViewer {
 
   private recomputePageGeometry(): void {
     const count = this.metadata.page_count;
-    this.pageOffsets = new Array<number>(count);
-    this.pageHeights = new Array<number>(count);
+    this.pageOffsets = new Float64Array(count);
+    this.pageHeights = new Float64Array(count);
+    let maxW = 0;
     let y = CONTAINER_TOP_PAD;
     for (let i = 0; i < count; i++) {
       const sz = this.metadata.page_sizes[i] ?? { width: 612, height: 792 };
+      if (sz.width > maxW) maxW = sz.width;
       const h = Math.round(sz.height * this.zoom);
       this.pageOffsets[i] = y;
       this.pageHeights[i] = h;
       y += h + PAGE_GAP;
     }
+    this.maxPageWidthPt = Math.max(1, maxW);
+    const totalHeightPx = count > 0 ? Math.round(y - PAGE_GAP + 48) : CONTAINER_TOP_PAD;
+    this.pagesContainer.style.minWidth = `${Math.round(this.maxPageWidthPt * this.zoom) + CONTAINER_SIDE_PAD * 2}px`;
+    this.pagesContainer.style.minHeight = `${totalHeightPx}px`;
+  }
+
+  private createOrRecycleSlot(index: number): PageSlotState {
+    const sz = this.metadata.page_sizes[index] ?? { width: 612, height: 792 };
+    const el = this.recycledSlotEls.pop() ?? document.createElement("div");
+    el.className = "page-slot";
+    el.dataset.page = String(index);
+    el.style.width = `${Math.round(sz.width * this.zoom)}px`;
+    el.style.height = `${this.pageHeights[index]}px`;
+    return {
+      index,
+      element: el,
+      canvas: null,
+      pendingImg: null,
+      tileLayer: null,
+      tiledKey: "",
+      tilesRequested: new Set<string>(),
+      activeRenderPromise: null,
+      textLayer: null,
+      linkLayer: null,
+      linksData: null,
+      linksDocGen: 0,
+      linksLoading: false,
+      renderedScale: 0,
+      renderedDocGen: 0,
+      activeRenderGen: 0,
+      textLoaded: false,
+      textLoading: false,
+      visible: false,
+    };
+  }
+
+  private unmountSlot(slot: PageSlotState): void {
+    this.disposeSlotResources(slot);
+    slot.element.remove();
+    slot.visible = false;
+    if (this.recycledSlotEls.length < 32) {
+      this.recycledSlotEls.push(slot.element);
+    }
+  }
+
+  private findVisibleRange(viewTop: number, viewBot: number): [number, number] {
+    const count = this.pageOffsets.length;
+    if (count === 0) return [0, -1];
+
+    // Binary search first index whose bottom >= viewTop.
+    let lo = 0;
+    let hi = count - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.pageOffsets[mid] + this.pageHeights[mid] >= viewTop) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    const visStart = lo;
+
+    // Binary search last index whose top <= viewBot.
+    lo = visStart;
+    hi = count - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.pageOffsets[mid] <= viewBot) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return [visStart, lo];
+  }
+
+  private syncMountedWindow(visStart: number, visEnd: number): void {
+    const count = this.pageOffsets.length;
+    if (count === 0 || visEnd < visStart) {
+      for (const slot of this.mountedSlots.values()) {
+        this.unmountSlot(slot);
+      }
+      this.mountedSlots.clear();
+      this.mountedWinStart = -1;
+      this.mountedWinEnd = -1;
+      this.topSpacer.style.display = "none";
+      this.bottomSpacer.style.display = "none";
+      return;
+    }
+
+    const OVERSCAN = 6;
+    const winStart = Math.max(0, visStart - OVERSCAN);
+    const winEnd = Math.min(count - 1, visEnd + OVERSCAN);
+
+    const topH =
+      winStart > 0 ? Math.max(0, this.pageOffsets[winStart] - CONTAINER_TOP_PAD - PAGE_GAP) : 0;
+    if (topH > 0) {
+      this.topSpacer.style.height = `${topH}px`;
+      this.topSpacer.style.display = "block";
+    } else {
+      this.topSpacer.style.display = "none";
+    }
+
+    const lastBottom = this.pageOffsets[count - 1] + this.pageHeights[count - 1];
+    const winEndBottom = this.pageOffsets[winEnd] + this.pageHeights[winEnd];
+    const botH = winEnd + 1 < count ? Math.max(0, lastBottom - winEndBottom - PAGE_GAP) : 0;
+    if (botH > 0) {
+      this.bottomSpacer.style.height = `${botH}px`;
+      this.bottomSpacer.style.display = "block";
+    } else {
+      this.bottomSpacer.style.display = "none";
+    }
+
+    // Evict slots outside the active virtualized window.
+    for (const [idx, slot] of Array.from(this.mountedSlots.entries())) {
+      if (idx < winStart || idx > winEnd) {
+        this.unmountSlot(slot);
+        this.mountedSlots.delete(idx);
+      }
+    }
+
+    if (winStart === this.mountedWinStart && winEnd === this.mountedWinEnd) {
+      return;
+    }
+
+    const rangeChangedLarge =
+      this.mountedWinStart === -1 ||
+      winEnd < this.mountedWinStart ||
+      winStart > this.mountedWinEnd;
+
+    if (rangeChangedLarge) {
+      const frag = document.createDocumentFragment();
+      for (let i = winStart; i <= winEnd; i++) {
+        let slot = this.mountedSlots.get(i);
+        if (!slot) {
+          slot = this.createOrRecycleSlot(i);
+          this.mountedSlots.set(i, slot);
+        }
+        frag.appendChild(slot.element);
+      }
+      this.bottomSpacer.before(frag);
+    } else {
+      // Mount prepended prefix before old winStart.
+      if (winStart < this.mountedWinStart) {
+        const frag = document.createDocumentFragment();
+        const anchorNode = this.mountedSlots.get(this.mountedWinStart)?.element ?? this.bottomSpacer;
+        for (let i = winStart; i < this.mountedWinStart; i++) {
+          let slot = this.mountedSlots.get(i);
+          if (!slot) {
+            slot = this.createOrRecycleSlot(i);
+            this.mountedSlots.set(i, slot);
+          }
+          frag.appendChild(slot.element);
+        }
+        this.pagesContainer.insertBefore(frag, anchorNode);
+      }
+      // Mount appended suffix after old winEnd.
+      if (winEnd > this.mountedWinEnd) {
+        const frag = document.createDocumentFragment();
+        for (let i = this.mountedWinEnd + 1; i <= winEnd; i++) {
+          let slot = this.mountedSlots.get(i);
+          if (!slot) {
+            slot = this.createOrRecycleSlot(i);
+            this.mountedSlots.set(i, slot);
+          }
+          frag.appendChild(slot.element);
+        }
+        this.bottomSpacer.before(frag);
+      }
+    }
+
+    this.mountedWinStart = winStart;
+    this.mountedWinEnd = winEnd;
   }
 
   private buildPageSlots(): void {
-    if (this.observer) {
-      this.observer.disconnect();
+    for (const slot of this.mountedSlots.values()) {
+      this.unmountSlot(slot);
     }
-    // Explicitly tear down old canvas backing textures and overlay DOM trees before clearing.
-    for (const slot of this.slots) {
-      this.disposeSlotResources(slot);
-    }
+    this.mountedSlots.clear();
+    this.mountedWinStart = -1;
+    this.mountedWinEnd = -1;
     this.pagesContainer.innerHTML = "";
-    this.slots = [];
+    this.pagesContainer.appendChild(this.topSpacer);
+    this.pagesContainer.appendChild(this.bottomSpacer);
     this.recomputePageGeometry();
-
-    this.observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          const idxStr = (entry.target as HTMLElement).dataset.page;
-          if (!idxStr) continue;
-          const slot = this.slots[Number(idxStr)];
-          if (!slot) continue;
-          slot.visible = entry.isIntersecting;
-          if (entry.isIntersecting) {
-            const prio = slot.index === this.currentPage ? 0 : 1;
-            void this.ensurePageRendered(slot, false, prio).then(() => {
-              if (slot.visible) {
-                void this.ensureTextLayer(slot.index);
-                void this.ensureLinkLayer(slot.index);
-              }
-            });
-          } else {
-            this.releaseOffscreenResources(slot);
-          }
-        }
-      },
-      {
-        root: this.viewport,
-        rootMargin: "450px 0px",
-        threshold: 0.01,
-      }
+    const [visStart, visEnd] = this.findVisibleRange(
+      this.viewport.scrollTop - 400,
+      this.viewport.scrollTop + this.viewport.clientHeight + 900,
     );
+    this.syncMountedWindow(visStart, visEnd);
+  }
 
-    const frag = document.createDocumentFragment();
-    for (let i = 0; i < this.metadata.page_count; i++) {
-      const sz = this.metadata.page_sizes[i] ?? { width: 612, height: 792 };
-      const el = document.createElement("div");
-      el.className = "page-slot";
-      el.dataset.page = String(i);
-      el.style.width = `${Math.round(sz.width * this.zoom)}px`;
-      el.style.height = `${this.pageHeights[i]}px`;
-
-      frag.appendChild(el);
-      const slot: PageSlotState = {
-        index: i,
-        element: el,
-        canvas: null,
-        pendingImg: null,
-        activeRenderPromise: null,
-        textLayer: null,
-        linkLayer: null,
-        linksData: null,
-        linksDocGen: 0,
-        linksLoading: false,
-        renderedScale: 0,
-        renderedDocGen: 0,
-        activeRenderGen: 0,
-        textLoaded: false,
-        textLoading: false,
-        visible: false,
-      };
-      this.slots.push(slot);
-      this.observer.observe(el);
+  private clearSlotTiles(slot: PageSlotState): void {
+    slot.tiledKey = "";
+    slot.tilesRequested.clear();
+    if (slot.tileLayer) {
+      slot.tileLayer.querySelectorAll("img").forEach((img) => {
+        img.src = "";
+      });
+      slot.tileLayer.remove();
+      slot.tileLayer = null;
     }
-    this.pagesContainer.appendChild(frag);
+  }
+
+  private scheduleVisibleTileRefresh(): void {
+    if (this.tileScrollRafId !== null) return;
+    this.tileScrollRafId = window.requestAnimationFrame(() => {
+      this.tileScrollRafId = null;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const targetScale = this.zoom * dpr;
+      for (const slot of this.mountedSlots.values()) {
+        if (!slot.visible) continue;
+        const sz = this.metadata.page_sizes[slot.index] ?? { width: 612, height: 792 };
+        const fullW = Math.min(MAX_RASTER_DIM_PX, Math.max(1, Math.round(sz.width * targetScale)));
+        const fullH = Math.min(MAX_RASTER_DIM_PX, Math.max(1, Math.round(sz.height * targetScale)));
+        if (fullW * fullH * 4 > TILED_RENDER_BYTE_THRESHOLD) {
+          void this.ensurePageRendered(slot, false, slot.index === this.currentPage ? 0 : 1);
+        }
+      }
+    });
+  }
+
+  private requestClosestFallbackCanvas(
+    slot: PageSlotState,
+    docGen: number,
+    reqGen: number,
+    targetScale: number,
+    sz: PageSize,
+    wPtMilli: number,
+    hPtMilli: number,
+    isStillCurrent: () => boolean,
+  ): void {
+    void invoke<number | null>("get_closest_cached_scale", {
+      docGen,
+      pageIndex: slot.index,
+      scale: targetScale,
+      widthPt: sz.width,
+      heightPt: sz.height,
+    })
+      .then(async (fallbackScale) => {
+        if (
+          fallbackScale === null ||
+          slot.canvas !== null ||
+          !isStillCurrent() ||
+          reqGen !== this.renderGen ||
+          docGen !== this.metadata.generation
+        ) {
+          return;
+        }
+        const fbMicros = Math.max(1, Math.round(fallbackScale * 1_000_000));
+        const fbUrl = `mobipage://localhost/p/${docGen}/${slot.index}/${fbMicros}/${wPtMilli}/${hPtMilli}/${reqGen}/0?cached_only=1`;
+        const fbImg = document.createElement("img");
+        fbImg.className = "page-canvas";
+        fbImg.decoding = "async";
+        fbImg.draggable = false;
+        fbImg.src = fbUrl;
+        try {
+          await fbImg.decode();
+        } catch {
+          fbImg.src = "";
+          return;
+        }
+        // Never allow a lower-resolution fallback to overwrite a finished exact/newer render.
+        if (
+          slot.canvas === null &&
+          isStillCurrent() &&
+          reqGen === this.renderGen &&
+          docGen === this.metadata.generation &&
+          (slot.visible || Math.abs(slot.index - this.currentPage) <= 1)
+        ) {
+          slot.element.prepend(fbImg);
+          slot.canvas = fbImg;
+          slot.renderedScale = fallbackScale;
+          slot.renderedDocGen = docGen;
+        } else {
+          fbImg.src = "";
+        }
+      })
+      .catch(() => {});
+  }
+
+  private ensureTiledPageRendered(
+    slot: PageSlotState,
+    targetScale: number,
+    sz: PageSize,
+    fullW: number,
+    fullH: number,
+    docGen: number,
+    reqGen: number,
+    scaleMicros: number,
+    wPtMilli: number,
+    hPtMilli: number,
+    basePriority: number,
+    force: boolean,
+  ): Promise<void> {
+    const tiledKey = `${docGen}:${reqGen}:${fullW}x${fullH}`;
+    let prevLayer: HTMLDivElement | null = null;
+    if (force || slot.tiledKey !== tiledKey) {
+      if (slot.pendingImg) {
+        slot.pendingImg.src = "";
+        slot.pendingImg = null;
+      }
+      prevLayer = slot.tileLayer;
+      const freshLayer = document.createElement("div");
+      freshLayer.className = "tile-layer";
+      if (slot.canvas) {
+        slot.canvas.after(freshLayer);
+      } else {
+        slot.element.prepend(freshLayer);
+      }
+      slot.tileLayer = freshLayer;
+      slot.tiledKey = tiledKey;
+      slot.tilesRequested.clear();
+    }
+
+    if (!slot.canvas && !force) {
+      this.requestClosestFallbackCanvas(
+        slot,
+        docGen,
+        reqGen,
+        targetScale,
+        sz,
+        wPtMilli,
+        hPtMilli,
+        () => slot.tiledKey === tiledKey,
+      );
+    }
+
+    const layer = slot.tileLayer;
+    if (!layer) return Promise.resolve();
+
+    const cols = Math.ceil(fullW / TILE_SIZE_PX);
+    const rows = Math.ceil(fullH / TILE_SIZE_PX);
+
+    // Compute visible fraction of this slot within viewport so visible tiles take strict priority.
+    const vpRect = this.viewport.getBoundingClientRect();
+    const slotRect = slot.element.getBoundingClientRect();
+    const slotW = Math.max(1, slotRect.width);
+    const slotH = Math.max(1, slotRect.height);
+
+    const visLeft = Math.max(0, (vpRect.left - slotRect.left) / slotW) * fullW;
+    const visRight = Math.min(1, (vpRect.right - slotRect.left) / slotW) * fullW;
+    const visTop = Math.max(0, (vpRect.top - slotRect.top) / slotH) * fullH;
+    const visBot = Math.min(1, (vpRect.bottom - slotRect.top) / slotH) * fullH;
+
+    let minCol = Math.max(0, Math.floor(visLeft / TILE_SIZE_PX) - 1);
+    let maxCol = Math.min(cols - 1, Math.floor(Math.max(0, visRight - 1) / TILE_SIZE_PX) + 1);
+    let minRow = Math.max(0, Math.floor(visTop / TILE_SIZE_PX) - 1);
+    let maxRow = Math.min(rows - 1, Math.floor(Math.max(0, visBot - 1) / TILE_SIZE_PX) + 1);
+
+    if (minCol > maxCol || minRow > maxRow) {
+      minCol = 0;
+      maxCol = Math.min(cols - 1, 1);
+      minRow = 0;
+      maxRow = Math.min(rows - 1, 1);
+    }
+
+    const visCenterX = (visLeft + visRight) * 0.5;
+    const visCenterY = (visTop + visBot) * 0.5;
+
+    interface TileJob {
+      tx: number;
+      ty: number;
+      tw: number;
+      th: number;
+      prio: number;
+      dist: number;
+      id: string;
+    }
+
+    const jobs: TileJob[] = [];
+    for (let r = minRow; r <= maxRow; r++) {
+      for (let c = minCol; c <= maxCol; c++) {
+        const tx = c * TILE_SIZE_PX;
+        const ty = r * TILE_SIZE_PX;
+        const tw = Math.min(TILE_SIZE_PX, fullW - tx);
+        const th = Math.min(TILE_SIZE_PX, fullH - ty);
+        const id = `${tx},${ty}`;
+        if (slot.tilesRequested.has(id)) continue;
+        const intersectsVp =
+          tx + tw > visLeft && tx < visRight && ty + th > visTop && ty < visBot;
+        const cx = tx + tw * 0.5;
+        const cy = ty + th * 0.5;
+        const dist = (cx - visCenterX) ** 2 + (cy - visCenterY) ** 2;
+        jobs.push({
+          tx,
+          ty,
+          tw,
+          th,
+          prio: intersectsVp ? basePriority : Math.min(3, basePriority + 1),
+          dist,
+          id,
+        });
+      }
+    }
+
+    jobs.sort((a, b) => a.prio - b.prio || a.dist - b.dist);
+
+    const tilePromises = jobs.map(async (job) => {
+      slot.tilesRequested.add(job.id);
+      const tileImg = document.createElement("img");
+      tileImg.className = "page-tile";
+      tileImg.decoding = "async";
+      tileImg.draggable = false;
+      tileImg.style.left = `${(job.tx * 100) / fullW}%`;
+      tileImg.style.top = `${(job.ty * 100) / fullH}%`;
+      tileImg.style.width = `${(job.tw * 100) / fullW}%`;
+      tileImg.style.height = `${(job.th * 100) / fullH}%`;
+      tileImg.src = `mobipage://localhost/t/${docGen}/${slot.index}/${scaleMicros}/${wPtMilli}/${hPtMilli}/${job.tx}/${job.ty}/${job.tw}/${job.th}/${reqGen}/${job.prio}`;
+      try {
+        await tileImg.decode();
+        if (
+          slot.tiledKey !== tiledKey ||
+          slot.tileLayer !== layer ||
+          reqGen !== this.renderGen ||
+          docGen !== this.metadata.generation
+        ) {
+          tileImg.src = "";
+          return;
+        }
+        layer.appendChild(tileImg);
+      } catch {
+        tileImg.src = "";
+        slot.tilesRequested.delete(job.id);
+      }
+    });
+
+    const batch = Promise.all(tilePromises).then(() => {
+      if (prevLayer) {
+        prevLayer.querySelectorAll("img").forEach((img) => {
+          img.src = "";
+        });
+        prevLayer.remove();
+      }
+      if (slot.tiledKey === tiledKey && reqGen === this.renderGen) {
+        slot.renderedScale = targetScale;
+        slot.renderedDocGen = docGen;
+      }
+    });
+    slot.activeRenderPromise = batch;
+    return batch;
   }
 
   private ensurePageRendered(
@@ -895,17 +1455,44 @@ class MobiViewer {
   ): Promise<void> {
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     const targetScale = this.zoom * dpr;
+    const sz = this.metadata.page_sizes[slot.index] ?? { width: 612, height: 792 };
+    const fullW = Math.min(MAX_RASTER_DIM_PX, Math.max(1, Math.round(sz.width * targetScale)));
+    const fullH = Math.min(MAX_RASTER_DIM_PX, Math.max(1, Math.round(sz.height * targetScale)));
+    const docGen = this.metadata.generation;
+    const reqGen = this.renderGen;
+    const scaleMicros = Math.max(1, Math.round(targetScale * 1_000_000));
+    const wPtMilli = Math.max(1, Math.round(sz.width * 1_000));
+    const hPtMilli = Math.max(1, Math.round(sz.height * 1_000));
+
+    if (fullW * fullH * 4 > TILED_RENDER_BYTE_THRESHOLD) {
+      return this.ensureTiledPageRendered(
+        slot,
+        targetScale,
+        sz,
+        fullW,
+        fullH,
+        docGen,
+        reqGen,
+        scaleMicros,
+        wPtMilli,
+        hPtMilli,
+        priority,
+        force,
+      );
+    }
 
     if (
       !force &&
       slot.canvas &&
-      slot.renderedDocGen === this.metadata.generation &&
+      slot.renderedDocGen === docGen &&
       Math.abs(slot.renderedScale - targetScale) < 0.005
     ) {
+      if (slot.tileLayer) {
+        this.clearSlotTiles(slot);
+      }
       return Promise.resolve();
     }
 
-    const reqGen = this.renderGen;
     if (!force && slot.activeRenderGen === reqGen && slot.activeRenderPromise) {
       return slot.activeRenderPromise;
     }
@@ -915,17 +1502,26 @@ class MobiViewer {
       slot.pendingImg = null;
     }
 
-    const sz = this.metadata.page_sizes[slot.index] ?? { width: 612, height: 792 };
-    const scaleMicros = Math.max(1, Math.round(targetScale * 1_000_000));
-    const wPtMilli = Math.max(1, Math.round(sz.width * 1_000));
-    const hPtMilli = Math.max(1, Math.round(sz.height * 1_000));
-    const url = `mobipage://localhost/p/${this.metadata.generation}/${slot.index}/${scaleMicros}/${wPtMilli}/${hPtMilli}/${reqGen}/${priority}`;
+    const url = `mobipage://localhost/p/${docGen}/${slot.index}/${scaleMicros}/${wPtMilli}/${hPtMilli}/${reqGen}/${priority}`;
 
     const nextImg = document.createElement("img");
     nextImg.className = "page-canvas";
     nextImg.decoding = "async";
     nextImg.draggable = false;
     slot.pendingImg = nextImg;
+
+    if (!slot.canvas && !force) {
+      this.requestClosestFallbackCanvas(
+        slot,
+        docGen,
+        reqGen,
+        targetScale,
+        sz,
+        wPtMilli,
+        hPtMilli,
+        () => slot.pendingImg === nextImg,
+      );
+    }
 
     const task = (async () => {
       try {
@@ -945,6 +1541,7 @@ class MobiViewer {
         }
         slot.pendingImg = null;
 
+        this.clearSlotTiles(slot);
         const prevImg = slot.canvas;
         slot.element.prepend(nextImg);
         if (prevImg && prevImg !== nextImg) {
@@ -975,22 +1572,17 @@ class MobiViewer {
   private renderVisibleAndAdjacent(): void {
     const viewTop = this.viewport.scrollTop - 400;
     const viewBot = this.viewport.scrollTop + this.viewport.clientHeight + 900;
-    const visibleSlots: PageSlotState[] = [];
+    const [visStart, visEnd] = this.findVisibleRange(viewTop, viewBot);
+    this.syncMountedWindow(visStart, visEnd);
 
-    for (const slot of this.slots) {
-      const top = this.pageOffsets[slot.index] ?? 0;
-      const bot = top + (this.pageHeights[slot.index] ?? 0);
-      if (bot >= viewTop && top <= viewBot) {
+    const visibleSlots: PageSlotState[] = [];
+    for (const slot of this.mountedSlots.values()) {
+      if (slot.index >= visStart && slot.index <= visEnd) {
         slot.visible = true;
         visibleSlots.push(slot);
       } else {
         slot.visible = false;
-        if (Math.abs(slot.index - this.currentPage) > 2 && slot.pendingImg) {
-          slot.pendingImg.src = "";
-          slot.pendingImg = null;
-          slot.activeRenderPromise = null;
-          slot.activeRenderGen = 0;
-        }
+        this.releaseOffscreenResources(slot);
       }
     }
 
@@ -1005,7 +1597,6 @@ class MobiViewer {
       const prio = slot.index === this.currentPage ? 0 : 1;
       void this.ensurePageRendered(slot, false, prio).then(() => {
         if (slot.visible) {
-          void this.ensureTextLayer(slot.index);
           void this.ensureLinkLayer(slot.index);
         }
       });
@@ -1013,7 +1604,7 @@ class MobiViewer {
 
     // Immediate alternating adjacent prefetch (left before right) if not already in viewport.
     for (const idx of [this.currentPage - 1, this.currentPage + 1]) {
-      const adj = this.slots[idx];
+      const adj = this.mountedSlots.get(idx);
       if (adj && !adj.visible) {
         void this.ensurePageRendered(adj, false, 2);
       }
@@ -1054,6 +1645,7 @@ class MobiViewer {
       slot.canvas = null;
       slot.renderedScale = 0;
     }
+    this.clearSlotTiles(slot);
     if (slot.textLayer) {
       slot.textLayer.remove();
       slot.textLayer = null;
@@ -1081,6 +1673,7 @@ class MobiViewer {
         slot.canvas = null;
         slot.renderedScale = 0;
       }
+      this.clearSlotTiles(slot);
     }
     if (dist > 3) {
       if (slot.textLayer) {
@@ -1095,21 +1688,78 @@ class MobiViewer {
     }
   }
 
+  private cacheTextLayout(pageIndex: number, layout: PageTextLayout): void {
+    this.textLayoutCache.delete(pageIndex);
+    if (this.textLayoutCache.size >= 24) {
+      const oldest = this.textLayoutCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.textLayoutCache.delete(oldest);
+      }
+    }
+    this.textLayoutCache.set(pageIndex, layout);
+  }
+
+  private restoreDragSelection(startX: number, startY: number, endX: number, endY: number): void {
+    if (Math.abs(endX - startX) < 3 && Math.abs(endY - startY) < 3) return;
+    const sel = window.getSelection();
+    if (!sel || !sel.isCollapsed) return;
+
+    const docAny = document as unknown as {
+      caretRangeFromPoint?: (x: number, y: number) => Range | null;
+    };
+    if (typeof docAny.caretRangeFromPoint !== "function") return;
+    const r1 = docAny.caretRangeFromPoint(startX, startY);
+    const r2 = docAny.caretRangeFromPoint(endX, endY);
+    if (!r1 || !r2) return;
+
+    const forward =
+      r1.compareBoundaryPoints(Range.START_TO_START, r2) <= 0;
+    const range = document.createRange();
+    if (forward) {
+      range.setStart(r1.startContainer, r1.startOffset);
+      range.setEnd(r2.startContainer, r2.startOffset);
+    } else {
+      range.setStart(r2.startContainer, r2.startOffset);
+      range.setEnd(r1.startContainer, r1.startOffset);
+    }
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  private mountTextLayout(slot: PageSlotState, pageIndex: number, layout: PageTextLayout): void {
+    if (!slot.textLayer) {
+      const layer = document.createElement("div");
+      layer.className = "text-layer";
+      slot.element.appendChild(layer);
+      slot.textLayer = layer;
+    }
+    this.populateTextLayer(slot, layout);
+    slot.textLoaded = true;
+    if (this.pendingSelectionDrag?.pageIndex === pageIndex) {
+      const drag = this.pendingSelectionDrag;
+      this.pendingSelectionDrag = null;
+      this.restoreDragSelection(drag.startX, drag.startY, drag.endX, drag.endY);
+    }
+  }
+
   private async ensureTextLayer(pageIndex: number, forceReload = false): Promise<void> {
-    const slot = this.slots[pageIndex];
+    const slot = this.mountedSlots.get(pageIndex);
     if (!slot || slot.textLoading || (slot.textLoaded && !forceReload)) return;
+
+    const docGen = this.metadata.generation;
+    const cached = !forceReload ? this.textLayoutCache.get(pageIndex) : undefined;
+    if (cached) {
+      this.cacheTextLayout(pageIndex, cached);
+      this.mountTextLayout(slot, pageIndex, cached);
+      return;
+    }
 
     slot.textLoading = true;
     try {
       const layout = await invoke<PageTextLayout>("get_page_text_layout", { pageIndex });
-      if (!slot.textLayer) {
-        const layer = document.createElement("div");
-        layer.className = "text-layer";
-        slot.element.appendChild(layer);
-        slot.textLayer = layer;
-      }
-      this.populateTextLayer(slot, layout);
-      slot.textLoaded = true;
+      if (this.metadata.generation !== docGen) return;
+      this.cacheTextLayout(pageIndex, layout);
+      this.mountTextLayout(slot, pageIndex, layout);
     } catch {
       // Ignore if page has no extractable text.
     } finally {
@@ -1152,7 +1802,7 @@ class MobiViewer {
   }
 
   private async ensureLinkLayer(pageIndex: number): Promise<void> {
-    const slot = this.slots[pageIndex];
+    const slot = this.mountedSlots.get(pageIndex);
     if (!slot || slot.linksLoading) return;
     if (slot.linksData && slot.linksDocGen === this.metadata.generation) {
       if (slot.linkLayer) {
@@ -1279,7 +1929,7 @@ class MobiViewer {
     this.hideLinkTooltip();
 
     const vpRect = this.viewport.getBoundingClientRect();
-    const visibleSlots = this.slots.filter((s) => s.visible);
+    const visibleSlots = Array.from(this.mountedSlots.values()).filter((s) => s.visible);
     await Promise.all(visibleSlots.map((s) => this.ensureLinkLayer(s.index)));
 
     const visibleLinks: Array<{
@@ -1351,13 +2001,12 @@ class MobiViewer {
 
     this.recomputePageGeometry();
 
-    // Update page slot boxes and scale text layers in one pass (no forced reflow).
+    // Update mounted page slot boxes and scale text layers in one pass (no forced reflow).
     const scaleStr = `scale(${this.zoom})`;
-    for (let i = 0; i < this.slots.length; i++) {
-      const slot = this.slots[i];
-      const sz = this.metadata.page_sizes[i] ?? { width: 612, height: 792 };
+    for (const slot of this.mountedSlots.values()) {
+      const sz = this.metadata.page_sizes[slot.index] ?? { width: 612, height: 792 };
       slot.element.style.width = `${Math.round(sz.width * this.zoom)}px`;
-      slot.element.style.height = `${this.pageHeights[i]}px`;
+      slot.element.style.height = `${this.pageHeights[slot.index]}px`;
       if (slot.textLayer) {
         slot.textLayer.style.transform = scaleStr;
       }
@@ -1365,8 +2014,12 @@ class MobiViewer {
         slot.linkLayer.style.transform = scaleStr;
       }
     }
-
     this.scrollToPosition(anchor.page, anchor.y_ratio, anchor.x_ratio);
+    const [visStart, visEnd] = this.findVisibleRange(
+      this.viewport.scrollTop - 400,
+      this.viewport.scrollTop + this.viewport.clientHeight + 900,
+    );
+    this.syncMountedWindow(visStart, visEnd);
     this.lastAnchor = anchor;
     this.updateHud();
     this.scheduleZoomRender();
@@ -1583,6 +2236,10 @@ class MobiViewer {
       this.bookmarks = switched.bookmarks ?? [];
       this.highlights = switched.highlights ?? [];
       this.history = switched.history ?? [];
+      this.textLayoutCache.clear();
+      this.pendingSelectionDrag = null;
+      this.hasExplicitPage = false;
+      this.userNavigated = false;
       this.renderGen += 1;
 
       const savedPos = switched.initial_position;
@@ -1763,6 +2420,56 @@ class MobiViewer {
     this.bookmarksListEl.appendChild(frag);
   }
 
+  private applyPageSizesUpdate(payload: PageSizesUpdatePayload): void {
+    if (
+      payload.generation !== this.metadata.generation ||
+      payload.page_sizes.length !== this.metadata.page_count
+    ) {
+      return;
+    }
+
+    const pos = this.initialized ? this.capturePosition() : this.lastAnchor;
+    const prevSizes = this.metadata.page_sizes;
+    this.metadata.page_sizes = payload.page_sizes;
+    this.metadata.sizes_exact = true;
+    this.recomputePageGeometry();
+
+    for (const slot of this.mountedSlots.values()) {
+      const prev = prevSizes[slot.index];
+      const next = this.metadata.page_sizes[slot.index] ?? { width: 612, height: 792 };
+      slot.element.style.width = `${Math.round(next.width * this.zoom)}px`;
+      slot.element.style.height = `${this.pageHeights[slot.index]}px`;
+
+      if (
+        prev &&
+        (Math.abs(prev.width - next.width) > 0.25 ||
+          Math.abs(prev.height - next.height) > 0.25)
+      ) {
+        slot.renderedDocGen = 0;
+        slot.linksData = null;
+        if (slot.textLayer) {
+          slot.textLayer.remove();
+          slot.textLayer = null;
+          slot.textLoaded = false;
+        }
+        if (slot.linkLayer) {
+          slot.linkLayer.remove();
+          slot.linkLayer = null;
+        }
+      }
+    }
+
+    if (this.fitMode !== "none") {
+      this.applyFitMode(pos);
+    } else {
+      this.scrollToPosition(pos.page, pos.y_ratio, pos.x_ratio);
+    }
+    this.lastAnchor = { ...pos };
+    if (this.initialized) {
+      this.renderVisibleAndAdjacent();
+    }
+  }
+
   private async deleteHighlight(pageIndex: number, highlightIndex: number): Promise<void> {
     try {
       this.highlights = await invoke<HighlightDto[]>("remove_highlight", {
@@ -1770,7 +2477,7 @@ class MobiViewer {
         highlightIndex,
       });
       this.renderHighlightsSidebar();
-      const slot = this.slots[pageIndex];
+      const slot = this.mountedSlots.get(pageIndex);
       if (slot) {
         await this.ensurePageRendered(slot, true, 0);
       }
@@ -1847,7 +2554,7 @@ class MobiViewer {
     const range = sel.getRangeAt(0);
     const byPage = new Map<number, Map<number, TopDownRect>>();
 
-    for (const slot of this.slots) {
+    for (const slot of this.mountedSlots.values()) {
       if (!slot.textLayer || !range.intersectsNode(slot.textLayer)) continue;
       const spans = slot.textLayer.querySelectorAll<HTMLElement>(".text-word");
       spans.forEach((span) => {
@@ -1889,7 +2596,7 @@ class MobiViewer {
         selectedText,
         color,
       });
-      const slot = this.slots[pageIndex];
+      const slot = this.mountedSlots.get(pageIndex);
       if (slot) {
         await this.ensurePageRendered(slot, true, 0);
       }
@@ -1951,11 +2658,13 @@ class MobiViewer {
       this.cancelLinkHintMode();
     }
     this.hideLinkTooltip();
+    this.textLayoutCache.clear();
+    this.pendingSelectionDrag = null;
     const pos = this.capturePosition();
     this.metadata = outcome.metadata;
     this.outline = outcome.outline;
 
-    if (this.slots.length === this.metadata.page_count) {
+    if (this.mountedSlots.size > 0 && this.pageOffsets.length === this.metadata.page_count) {
       this.reusePageSlotsOnReload();
     } else {
       this.buildPageSlots();
@@ -1978,15 +2687,15 @@ class MobiViewer {
 
   private reusePageSlotsOnReload(): void {
     this.recomputePageGeometry();
-    for (let i = 0; i < this.slots.length; i++) {
-      const slot = this.slots[i];
-      const sz = this.metadata.page_sizes[i] ?? { width: 612, height: 792 };
+    for (const slot of this.mountedSlots.values()) {
+      const sz = this.metadata.page_sizes[slot.index] ?? { width: 612, height: 792 };
       slot.element.style.width = `${Math.round(sz.width * this.zoom)}px`;
-      slot.element.style.height = `${this.pageHeights[i]}px`;
+      slot.element.style.height = `${this.pageHeights[slot.index]}px`;
       slot.renderedDocGen = 0;
       slot.activeRenderGen = 0;
       slot.linksDocGen = 0;
       slot.linksData = null;
+      this.clearSlotTiles(slot);
       if (slot.textLayer) {
         slot.textLayer.remove();
         slot.textLayer = null;
@@ -2109,7 +2818,7 @@ class MobiViewer {
       this.updateHud();
       if (this.initialized) {
         this.syncRenderFocus(lo);
-        for (const slot of this.slots) {
+        for (const slot of this.mountedSlots.values()) {
           if (Math.abs(slot.index - lo) > 2 && slot.pendingImg) {
             slot.pendingImg.src = "";
             slot.pendingImg = null;

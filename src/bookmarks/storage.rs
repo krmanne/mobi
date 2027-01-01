@@ -100,7 +100,7 @@ impl BookmarkStore {
                 doc.canonical_path = canonical_path.to_path_buf();
                 changed = true;
             }
-            if doc.content_sha256 != content_sha256 {
+            if !content_sha256.is_empty() && doc.content_sha256 != content_sha256 {
                 doc.content_sha256 = content_sha256.to_string();
                 changed = true;
             }
@@ -139,7 +139,9 @@ impl BookmarkStore {
         if let Some(idx) = self.find_doc_index(canonical_path, content_sha256) {
             let doc = &mut self.db.documents[idx];
             doc.canonical_path = canonical_path.to_path_buf();
-            doc.content_sha256 = content_sha256.to_string();
+            if !content_sha256.is_empty() {
+                doc.content_sha256 = content_sha256.to_string();
+            }
             doc.slots.insert(letter, pos.clone());
         } else {
             let mut slots = BTreeMap::new();

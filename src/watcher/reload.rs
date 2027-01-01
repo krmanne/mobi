@@ -82,10 +82,8 @@ where
         .name("mobi-pdf-watcher".into())
         .spawn(move || {
             let _keep_debouncer_alive = debouncer;
-            let mut last_hash = engine
-                .metadata()
-                .map(|m| m.content_hash)
-                .unwrap_or_default();
+            let mut last_hash = engine.content_hash();
+            let mut last_stamp = engine.file_stamp();
 
             loop {
                 if stop_flag.load(Ordering::SeqCst) {
@@ -104,16 +102,32 @@ where
                             continue;
                         }
 
-                        // Skip reload if bytes on disk are unchanged.
-                        if let Ok(new_hash) = crate::bookmarks::compute_file_sha256(&pdf_path)
+                        // Check latest hash computed on engine (may have completed asynchronously).
+                        let engine_hash = engine.content_hash();
+                        if !engine_hash.is_empty() {
+                            last_hash = engine_hash;
+                        }
+
+                        let cur_stamp = std::fs::metadata(&pdf_path)
+                            .map(|m| crate::pdf::DocumentFileStamp::from_metadata(&m))
+                            .unwrap_or(last_stamp);
+                        if cur_stamp == last_stamp && cur_stamp.file_size > 0 {
+                            continue;
+                        }
+
+                        // Skip reload if bytes on disk match the known SHA-256 hash.
+                        if !last_hash.is_empty()
+                            && let Ok(new_hash) = crate::bookmarks::compute_file_sha256(&pdf_path)
                             && new_hash == last_hash
                         {
+                            last_stamp = cur_stamp;
                             continue;
                         }
 
                         match reload_with_retries(&engine, &stop_flag) {
                             Ok(outcome) => {
                                 last_hash = outcome.metadata.content_hash.clone();
+                                last_stamp = engine.file_stamp();
                                 on_reload(outcome);
                             }
                             Err(err) => {

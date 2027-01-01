@@ -9,8 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::cache::DiskCache;
 use crate::error::{MobiError, Result};
 use crate::keybinds::HighlightColor;
 use crate::links::{PageLinksDto, extract_page_links};
@@ -23,7 +24,11 @@ use crate::pdf::outline::{
     extract_outline,
 };
 use crate::pdf::renderer::{
-    RenderCacheKey, RenderedBmp, RenderedPage, render_page_bmp, render_page_rgba,
+    MAX_RASTER_DIM_PX, RenderCacheKey, RenderedBmp, RenderedPage, TILE_SIZE_PX,
+    TILED_RENDER_BYTE_THRESHOLD, TileRect, render_page_bmp, render_page_bmp_tile, render_page_rgba,
+};
+use crate::pdf::search_index::{
+    FlatTextIndex, SearchMatch, locate_query_in_layout, normalize_page_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,7 +105,35 @@ impl Iterator for CenterOutIter {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Documents with at most this many pages eagerly collect exact dimensions and highlights on open.
+/// Larger documents sample key pages first and complete remaining scans in background center-out order.
+pub const LAZY_SCAN_PAGE_THRESHOLD: usize = 16;
+
+/// Files above this byte threshold defer full-file SHA-256 hashing off the critical open path.
+pub const DEFERRED_SHA256_THRESHOLD_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DocumentFileStamp {
+    pub file_size: u64,
+    pub modified_nanos: u128,
+}
+
+impl DocumentFileStamp {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Self {
+            file_size: meta.len(),
+            modified_nanos,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageSize {
     pub width: f64,
     pub height: f64,
@@ -113,6 +146,7 @@ pub struct DocumentMetadata {
     pub title: Option<String>,
     pub page_count: usize,
     pub page_sizes: Vec<PageSize>,
+    pub sizes_exact: bool,
     pub content_hash: String,
     pub generation: u64,
     pub has_unsaved_changes: bool,
@@ -139,9 +173,21 @@ impl CachedBitmap {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    bitmap: CachedBitmap,
+    touched_at: Instant,
+}
+
+impl CacheEntry {
+    fn byte_len(&self) -> usize {
+        self.bitmap.byte_len()
+    }
+}
+
 /// LRU render cache bounded by both entry count and total byte footprint.
 pub struct BoundedRenderCache {
-    lru: LruCache<(RenderCacheKey, u8), CachedBitmap>,
+    lru: LruCache<(RenderCacheKey, u8), CacheEntry>,
     total_bytes: usize,
     max_bytes: usize,
     evicted_since_trim: usize,
@@ -159,9 +205,15 @@ impl BoundedRenderCache {
     }
 
     pub fn get(&mut self, key: &RenderCacheKey) -> Option<Arc<RenderedPage>> {
-        match self.lru.get(&(*key, 0)) {
-            Some(CachedBitmap::Rgba(p)) => Some(Arc::clone(p)),
-            _ => None,
+        match self.lru.get_mut(&(*key, 0)) {
+            Some(entry) => {
+                entry.touched_at = Instant::now();
+                match &entry.bitmap {
+                    CachedBitmap::Rgba(p) => Some(Arc::clone(p)),
+                    _ => None,
+                }
+            }
+            None => None,
         }
     }
 
@@ -170,10 +222,48 @@ impl BoundedRenderCache {
     }
 
     pub fn get_bmp(&mut self, key: &RenderCacheKey) -> Option<Arc<RenderedBmp>> {
-        match self.lru.get(&(*key, 1)) {
-            Some(CachedBitmap::Bmp(b)) => Some(Arc::clone(b)),
-            _ => None,
+        match self.lru.get_mut(&(*key, 1)) {
+            Some(entry) => {
+                entry.touched_at = Instant::now();
+                match &entry.bitmap {
+                    CachedBitmap::Bmp(b) => Some(Arc::clone(b)),
+                    _ => None,
+                }
+            }
+            None => None,
         }
+    }
+
+    /// Find the closest cached BMP resolution for the same document generation and page.
+    /// Does not mutate LRU ordering so fallback peeks do not perturb eviction order.
+    pub fn get_closest_bmp(
+        &self,
+        key: &RenderCacheKey,
+    ) -> Option<(RenderCacheKey, Arc<RenderedBmp>)> {
+        let mut best: Option<(u32, u8, RenderCacheKey, Arc<RenderedBmp>)> = None;
+        for ((k, fmt), entry) in self.lru.iter() {
+            if *fmt != 1
+                || k.doc_generation != key.doc_generation
+                || k.page_index != key.page_index
+                || k.width_px == key.width_px
+                || k.is_tiled()
+            {
+                continue;
+            }
+            let CachedBitmap::Bmp(ref bmp) = entry.bitmap else {
+                continue;
+            };
+            let diff = k.width_px.abs_diff(key.width_px);
+            let upscaled_tie = u8::from(k.width_px < key.width_px);
+            let replace = match &best {
+                None => true,
+                Some((best_diff, best_tie, _, _)) => (diff, upscaled_tie) < (*best_diff, *best_tie),
+            };
+            if replace {
+                best = Some((diff, upscaled_tie, *k, Arc::clone(bmp)));
+            }
+        }
+        best.map(|(_, _, k, b)| (k, b))
     }
 
     pub fn put_bmp(&mut self, key: RenderCacheKey, value: Arc<RenderedBmp>) {
@@ -181,6 +271,7 @@ impl BoundedRenderCache {
     }
 
     fn put_inner(&mut self, full_key: (RenderCacheKey, u8), value: CachedBitmap) {
+        const ZOOM_GRACE: Duration = Duration::from_secs(2);
         let entry_bytes = value.byte_len();
         if entry_bytes > self.max_bytes {
             return;
@@ -191,14 +282,31 @@ impl BoundedRenderCache {
             self.evicted_since_trim += freed;
         }
         while self.total_bytes + entry_bytes > self.max_bytes {
-            let Some((_, evicted)) = self.lru.pop_lru() else {
+            // Brief grace retention for recently touched zoom entries if older LRU tail victims exist.
+            let candidate_key = self
+                .lru
+                .iter()
+                .rev()
+                .take(8)
+                .find(|(_, entry)| entry.touched_at.elapsed() >= ZOOM_GRACE)
+                .map(|(k, _)| *k);
+            let evicted = if let Some(vk) = candidate_key {
+                self.lru.pop(&vk)
+            } else {
+                self.lru.pop_lru().map(|(_, v)| v)
+            };
+            let Some(evicted) = evicted else {
                 break;
             };
             let freed = evicted.byte_len();
             self.total_bytes = self.total_bytes.saturating_sub(freed);
             self.evicted_since_trim += freed;
         }
-        if let Some((_, displaced)) = self.lru.push(full_key, value) {
+        let wrapped = CacheEntry {
+            bitmap: value,
+            touched_at: Instant::now(),
+        };
+        if let Some((_, displaced)) = self.lru.push(full_key, wrapped) {
             let freed = displaced.byte_len();
             self.total_bytes = self.total_bytes.saturating_sub(freed);
             self.evicted_since_trim += freed;
@@ -262,13 +370,27 @@ struct PdfSnapshot {
     doc_generation: u64,
     snapshot_version: u64,
     bytes: Arc<Vec<u8>>,
+    content_hash: String,
+    file_stamp: DocumentFileStamp,
+    cache_id: String,
     page_sizes: Vec<PageSize>,
+    sizes_exact: bool,
+    cached_outline: Option<DocumentOutline>,
+    cached_highlights: Option<Vec<HighlightDto>>,
     dirty_pages: HashSet<usize>,
 }
 
 enum ControlCommand {
     GetMetadata {
         reply: mpsc::Sender<Result<DocumentMetadata>>,
+    },
+    UpdateContentHash {
+        expected_doc_gen: u64,
+        hash: String,
+    },
+    EnsurePageSize {
+        page_index: usize,
+        reply: mpsc::Sender<Result<PageSize>>,
     },
     GetOutline {
         reply: mpsc::Sender<Result<DocumentOutline>>,
@@ -321,15 +443,43 @@ enum QueryCommand {
     DetectAutoOutline {
         reply: Box<dyn FnOnce(DocumentOutline) + Send>,
     },
+    CollectAllPageSizes {
+        center_page: usize,
+        expected_doc_gen: u64,
+        snapshot: Arc<Mutex<PdfSnapshot>>,
+        doc_generation: Arc<AtomicU64>,
+        queue: Arc<WorkQueue>,
+        reply: Box<dyn FnOnce(u64, Vec<PageSize>) + Send>,
+    },
+    ListHighlightsAsync {
+        expected_doc_gen: u64,
+        expected_highlight_seq: u64,
+        doc_generation: Arc<AtomicU64>,
+        highlight_seq: Arc<AtomicU64>,
+        unsaved_flag: Arc<AtomicBool>,
+        reply: Box<dyn FnOnce(u64, u64, Vec<HighlightDto>) + Send>,
+    },
+    BuildSearchChunk {
+        expected_doc_gen: u64,
+        start_page: usize,
+        chunk_size: usize,
+        doc_generation: Arc<AtomicU64>,
+        search_index: Arc<Mutex<FlatTextIndex>>,
+        queue: Arc<WorkQueue>,
+        reply: Option<Box<dyn FnOnce(u64) + Send>>,
+    },
 }
 
 impl QueryCommand {
-    fn dirty_page(&self) -> Option<usize> {
+    fn can_run_on_pool(&self, dirty_pages: &HashSet<usize>) -> bool {
         match self {
             Self::GetPageTextLayout { page_index, .. } | Self::GetPageLinks { page_index, .. } => {
-                Some(*page_index)
+                !dirty_pages.contains(page_index)
             }
-            Self::DetectAutoOutline { .. } => None,
+            Self::CollectAllPageSizes { .. } | Self::BuildSearchChunk { .. } => true,
+            Self::DetectAutoOutline { .. } | Self::ListHighlightsAsync { .. } => {
+                dirty_pages.is_empty()
+            }
         }
     }
 }
@@ -363,7 +513,7 @@ impl RenderReply {
     }
 }
 
-type InFlightKey = (u64, usize, u32, u32, u8);
+type InFlightKey = (RenderCacheKey, u8);
 
 struct QueuedRender {
     seq: u64,
@@ -373,6 +523,7 @@ struct QueuedRender {
     doc_generation: u64,
     page_index: usize,
     scale: f64,
+    tile: Option<TileRect>,
     key: InFlightKey,
     waiters: Vec<RenderReply>,
 }
@@ -494,6 +645,16 @@ impl WorkQueue {
         }
     }
 
+    fn update_center_out_page_sizes(&self, doc_gen: u64, page_sizes: &[PageSize]) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(session) = guard.center_out.as_mut()
+            && session.doc_generation == doc_gen
+            && session.page_sizes.len() == page_sizes.len()
+        {
+            session.page_sizes = page_sizes.to_vec();
+        }
+    }
+
     fn current_focus_gen(&self) -> u64 {
         self.state.lock().map(|g| g.focus_gen).unwrap_or(0)
     }
@@ -594,6 +755,7 @@ impl WorkQueue {
         scale: f64,
         pt_w: f64,
         pt_h: f64,
+        tile: Option<TileRect>,
         request_gen: u64,
         doc_generation: u64,
         priority: u8,
@@ -614,15 +776,9 @@ impl WorkQueue {
 
         Self::prune_stale_locked(&mut guard.renders, latest_gen);
 
-        let cache_key = make_cache_key(doc_generation, page_index, pt_w, pt_h, scale);
+        let cache_key = make_tile_cache_key(doc_generation, page_index, pt_w, pt_h, scale, tile);
         let fmt_tag = reply.format_tag();
-        let flight_key: InFlightKey = (
-            cache_key.doc_generation,
-            cache_key.page_index,
-            cache_key.width_px,
-            cache_key.height_px,
-            fmt_tag,
-        );
+        let flight_key: InFlightKey = (cache_key, fmt_tag);
 
         // Coalesce if an identical render is already in-flight on a worker.
         if let Some(waiters) = guard.in_flight.get_mut(&flight_key) {
@@ -630,7 +786,7 @@ impl WorkQueue {
             return Ok(());
         }
 
-        // Coalesce or replace queued renders for the same page and format.
+        // Coalesce or replace queued renders for the same page, format, and tile.
         if let Some(existing) = guard
             .renders
             .iter_mut()
@@ -647,8 +803,11 @@ impl WorkQueue {
         while i < guard.renders.len() {
             let item = &guard.renders[i];
             if item.page_index == page_index
-                && item.key.4 == fmt_tag
-                && item.request_gen <= request_gen
+                && item.key.1 == fmt_tag
+                && (item.request_gen < request_gen
+                    || (item.request_gen == request_gen
+                        && (item.key.0.width_px != cache_key.width_px
+                            || item.key.0.height_px != cache_key.height_px)))
             {
                 let displaced = guard.renders.swap_remove(i);
                 for w in displaced.waiters {
@@ -670,6 +829,7 @@ impl WorkQueue {
             doc_generation,
             page_index,
             scale,
+            tile,
             key: flight_key,
             waiters: vec![reply],
         });
@@ -799,20 +959,30 @@ impl WorkQueue {
                     width: 612.0,
                     height: 792.0,
                 });
-            let cache_key = make_cache_key(
+            let full_w = ((sz.width * session.scale).round() as i32).clamp(1, MAX_RASTER_DIM_PX as i32) as u32;
+            let full_h = ((sz.height * session.scale).round() as i32).clamp(1, MAX_RASTER_DIM_PX as i32) as u32;
+            let est_bytes = (full_w as usize) * (full_h as usize) * 4;
+            let tile = if session.format == RenderFormat::Bmp
+                && est_bytes > TILED_RENDER_BYTE_THRESHOLD
+            {
+                Some(TileRect {
+                    x_px: 0,
+                    y_px: 0,
+                    w_px: full_w.min(TILE_SIZE_PX),
+                    h_px: full_h.min(TILE_SIZE_PX),
+                })
+            } else {
+                None
+            };
+            let cache_key = make_tile_cache_key(
                 session.doc_generation,
                 page_index,
                 sz.width,
                 sz.height,
                 session.scale,
+                tile,
             );
-            let flight_key: InFlightKey = (
-                cache_key.doc_generation,
-                cache_key.page_index,
-                cache_key.width_px,
-                cache_key.height_px,
-                session.format.tag(),
-            );
+            let flight_key: InFlightKey = (cache_key, session.format.tag());
 
             if let Ok(c) = cache.lock()
                 && c.contains(&cache_key, session.format)
@@ -837,6 +1007,7 @@ impl WorkQueue {
                 doc_generation: session.doc_generation,
                 page_index,
                 scale: session.scale,
+                tile,
                 key: flight_key,
                 waiters: Vec::new(),
             });
@@ -969,10 +1140,10 @@ impl WorkQueue {
 
             // Only pop read-only queries after foreground/adjacent bitmaps so text/links never stall rendering.
             if !guard.renders.iter().any(|r| r.priority <= 2)
-                && let Some(pos) = guard.queries.iter().position(|q| match q.dirty_page() {
-                    Some(p) => !dirty_pages.contains(&p),
-                    None => dirty_pages.is_empty(),
-                })
+                && let Some(pos) = guard
+                    .queries
+                    .iter()
+                    .position(|q| q.can_run_on_pool(&dirty_pages))
                 && let Some(query) = guard.queries.remove(pos)
             {
                 return Some(PoolTask::Query(query));
@@ -1012,11 +1183,20 @@ impl WorkQueue {
 
 struct EngineShutdownGuard {
     queue: Arc<WorkQueue>,
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl Drop for EngineShutdownGuard {
     fn drop(&mut self) {
         self.queue.close();
+        if let Ok(mut guard) = self.workers.lock() {
+            let current_id = thread::current().id();
+            for handle in guard.drain(..) {
+                if handle.thread().id() != current_id {
+                    let _ = handle.join();
+                }
+            }
+        }
     }
 }
 
@@ -1028,9 +1208,12 @@ pub struct PdfEngine {
     cache: Arc<Mutex<BoundedRenderCache>>,
     text_cache: Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
+    disk_cache: Option<Arc<DiskCache>>,
+    search_index: Arc<Mutex<FlatTextIndex>>,
     snapshot: Arc<Mutex<PdfSnapshot>>,
     doc_generation: Arc<AtomicU64>,
     render_generation: Arc<AtomicU64>,
+    highlight_seq: Arc<AtomicU64>,
     self_write_guard: Arc<Mutex<Option<Instant>>>,
     unsaved_flag: Arc<AtomicBool>,
     _shutdown: Arc<EngineShutdownGuard>,
@@ -1046,6 +1229,15 @@ impl PdfEngine {
         cache_capacity: usize,
         cache_max_bytes: usize,
     ) -> Result<Self> {
+        Self::open_with_options(path, cache_capacity, cache_max_bytes, None)
+    }
+
+    pub fn open_with_options(
+        path: &Path,
+        cache_capacity: usize,
+        cache_max_bytes: usize,
+        disk_cache: Option<Arc<DiskCache>>,
+    ) -> Result<Self> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let cache = Arc::new(Mutex::new(BoundedRenderCache::new(
             cache_capacity,
@@ -1054,42 +1246,61 @@ impl PdfEngine {
         let text_cap = NonZeroUsize::new(24).expect("non-zero text cache capacity");
         let text_cache = Arc::new(Mutex::new(LruCache::new(text_cap)));
         let links_cache = Arc::new(Mutex::new(HashMap::new()));
+        let search_index = Arc::new(Mutex::new(FlatTextIndex::default()));
         let doc_generation = Arc::new(AtomicU64::new(1));
         let render_generation = Arc::new(AtomicU64::new(1));
+        let highlight_seq = Arc::new(AtomicU64::new(1));
         let self_write_guard = Arc::new(Mutex::new(None));
         let unsaved_flag = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(WorkQueue::new());
 
-        let (shared_bytes, content_hash) = read_and_validate_pdf_bytes(&canonical)?;
+        let (shared_bytes, mut content_hash, file_stamp) =
+            read_and_validate_pdf_bytes_fast(&canonical)?;
         let snapshot = Arc::new(Mutex::new(PdfSnapshot {
             doc_generation: 1,
             snapshot_version: 1,
             bytes: Arc::clone(&shared_bytes),
+            content_hash: content_hash.clone(),
+            file_stamp,
+            cache_id: String::new(),
             page_sizes: Vec::new(),
+            sizes_exact: false,
+            cached_outline: None,
+            cached_highlights: None,
             dirty_pages: HashSet::new(),
         }));
 
         // Primary mutable worker opens and owns the mutable Poppler document on its thread.
-        let (init_tx, init_rx) = mpsc::channel::<Result<Vec<PageSize>>>();
+        let (init_tx, init_rx) =
+            mpsc::channel::<Result<(Vec<PageSize>, bool, Option<String>)>>();
         let primary_queue = Arc::clone(&queue);
         let primary_bytes = Arc::clone(&shared_bytes);
         let primary_canonical = canonical.clone();
         let primary_cache = Arc::clone(&cache);
         let primary_text_cache = Arc::clone(&text_cache);
         let primary_links_cache = Arc::clone(&links_cache);
+        let primary_disk_cache = disk_cache.clone();
+        let primary_search_index = Arc::clone(&search_index);
+        let primary_hash = content_hash.clone();
         let primary_snapshot = Arc::clone(&snapshot);
         let primary_doc_gen = Arc::clone(&doc_generation);
         let primary_render_gen = Arc::clone(&render_generation);
+        let primary_hl_seq = Arc::clone(&highlight_seq);
         let primary_self_write = Arc::clone(&self_write_guard);
         let primary_unsaved = Arc::clone(&unsaved_flag);
 
-        thread::Builder::new()
+        let mut workers = Vec::with_capacity(4);
+        let primary_handle = thread::Builder::new()
             .name("mobi-pdf-primary".into())
             .spawn(move || {
                 let doc = match open_doc_from_shared(&primary_canonical, primary_bytes) {
                     Ok(doc) => {
-                        let sizes = collect_page_sizes(&doc);
-                        let _ = init_tx.send(Ok(sizes));
+                        let (initial, exact) = collect_initial_page_sizes(&doc, 0);
+                        let title = doc
+                            .title()
+                            .map(|s| s.to_string())
+                            .filter(|s| !s.trim().is_empty());
+                        let _ = init_tx.send(Ok((initial, exact, title)));
                         doc
                     }
                     Err(err) => {
@@ -1101,24 +1312,70 @@ impl PdfEngine {
                     primary_queue,
                     primary_canonical,
                     doc,
-                    content_hash,
+                    primary_hash,
                     primary_cache,
                     primary_text_cache,
                     primary_links_cache,
+                    primary_disk_cache,
+                    primary_search_index,
                     primary_snapshot,
                     primary_doc_gen,
                     primary_render_gen,
+                    primary_hl_seq,
                     primary_self_write,
                     primary_unsaved,
                 );
             })
             .map_err(|e| MobiError::Internal(format!("failed to spawn primary PDF worker: {e}")))?;
+        workers.push(primary_handle);
 
-        let initial_sizes = init_rx
+        let (mut initial_sizes, mut sizes_exact, title) = init_rx
             .recv()
             .map_err(|_| MobiError::Internal("PDF worker exited during init".into()))??;
+        let page_count = initial_sizes.len();
+
+        let mut cache_id = String::new();
+        let mut cached_outline = None;
+        let mut cached_highlights = None;
+        if let Some(ref dc) = disk_cache {
+            let (id, maybe_cached) = dc.prepare_document(
+                &canonical,
+                file_stamp.file_size,
+                file_stamp.modified_nanos,
+                &content_hash,
+                page_count,
+                title.clone(),
+            );
+            cache_id = id;
+            if let Some(cached) = maybe_cached {
+                if !cached.page_sizes.is_empty() && cached.page_sizes.len() == page_count {
+                    initial_sizes = cached.page_sizes;
+                    sizes_exact = true;
+                }
+                cached_outline = cached.outline;
+                cached_highlights = cached.highlights;
+                if content_hash.is_empty() && !cached.content_sha256.is_empty() {
+                    content_hash = cached.content_sha256;
+                    let _ = queue.push_control(ControlCommand::UpdateContentHash {
+                        expected_doc_gen: 1,
+                        hash: content_hash.clone(),
+                    });
+                }
+            } else if sizes_exact {
+                dc.store_page_sizes_async(&cache_id, initial_sizes.clone(), title);
+            }
+        }
+
         if let Ok(mut guard) = snapshot.lock() {
+            guard.content_hash = content_hash;
+            guard.cache_id = cache_id;
             guard.page_sizes = initial_sizes;
+            guard.sizes_exact = sizes_exact;
+            guard.cached_outline = cached_outline;
+            guard.cached_highlights = cached_highlights;
+        }
+        if let Ok(mut idx) = search_index.lock() {
+            idx.reset(1, page_count);
         }
 
         // Parallel read-only render/query worker pool (total 2..=4 workers).
@@ -1133,7 +1390,7 @@ impl PdfEngine {
             let p_snapshot = Arc::clone(&snapshot);
             let p_doc_gen = Arc::clone(&doc_generation);
             let p_render_gen = Arc::clone(&render_generation);
-            thread::Builder::new()
+            let pool_handle = thread::Builder::new()
                 .name(format!("mobi-pdf-pool-{idx}"))
                 .spawn(move || {
                     run_pool_worker(
@@ -1147,10 +1404,12 @@ impl PdfEngine {
                 .map_err(|e| {
                     MobiError::Internal(format!("failed to spawn pool PDF worker: {e}"))
                 })?;
+            workers.push(pool_handle);
         }
 
         let shutdown = Arc::new(EngineShutdownGuard {
             queue: Arc::clone(&queue),
+            workers: Mutex::new(workers),
         });
 
         Ok(Self {
@@ -1158,9 +1417,12 @@ impl PdfEngine {
             cache,
             text_cache,
             links_cache,
+            disk_cache,
+            search_index,
             snapshot,
             doc_generation,
             render_generation,
+            highlight_seq,
             self_write_guard,
             unsaved_flag,
             _shutdown: shutdown,
@@ -1183,14 +1445,192 @@ impl PdfEngine {
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
     }
 
-    /// Fast outline check for startup: returns native PDF outline immediately if present;
-    /// otherwise returns `(empty AutoDetected, true)` so caller can compute headings asynchronously.
+    /// Fast outline check for startup: uses L2 disk cache if warm, else returns native PDF
+    /// outline immediately if present; otherwise returns `(empty AutoDetected, true)` so caller
+    /// computes headings asynchronously.
     pub fn native_outline_or_defer(&self) -> Result<(DocumentOutline, bool)> {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        let cache_id = if let Ok(guard) = self.snapshot.lock()
+            && guard.doc_generation == doc_gen
+        {
+            if let Some(ref cached) = guard.cached_outline {
+                return Ok((cached.clone(), false));
+            }
+            guard.cache_id.clone()
+        } else {
+            String::new()
+        };
+
         let (reply, rx) = mpsc::channel();
         self.queue
             .push_control(ControlCommand::GetNativeOutlineFast { reply })?;
+        let (outline, needs_defer) = rx
+            .recv()
+            .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))??;
+        if !needs_defer && let Some(ref dc) = self.disk_cache {
+            dc.store_outline_async(&cache_id, outline.clone());
+        }
+        Ok((outline, needs_defer))
+    }
+
+    pub fn cached_highlights_fast(&self) -> Option<Vec<HighlightDto>> {
+        if self.has_unsaved_changes() {
+            return None;
+        }
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        self.snapshot.lock().ok().and_then(|s| {
+            if s.doc_generation == doc_gen {
+                s.cached_highlights.clone()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Synchronously obtain the exact size of a single page (and cache it in snapshot),
+    /// useful so an initial restored page > 0 uses exact dimensions before background scan completes.
+    pub fn ensure_page_size(&self, page_index: usize) -> Result<PageSize> {
+        let (reply, rx) = mpsc::channel();
+        self.queue
+            .push_control(ControlCommand::EnsurePageSize { page_index, reply })?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
+    }
+
+    pub fn are_page_sizes_exact(&self) -> bool {
+        self.snapshot
+            .lock()
+            .map(|s| s.sizes_exact)
+            .unwrap_or(false)
+    }
+
+    /// Queue background collection of exact page sizes in center-out order from `center_page`.
+    pub fn collect_all_page_sizes_async<F>(&self, center_page: usize, on_done: F) -> Result<()>
+    where
+        F: FnOnce(u64, Vec<PageSize>) + Send + 'static,
+    {
+        let expected_doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        let disk_cache = self.disk_cache.clone();
+        let snap_ref = Arc::clone(&self.snapshot);
+        self.queue.push_query(QueryCommand::CollectAllPageSizes {
+            center_page,
+            expected_doc_gen,
+            snapshot: Arc::clone(&self.snapshot),
+            doc_generation: Arc::clone(&self.doc_generation),
+            queue: Arc::clone(&self.queue),
+            reply: Box::new(move |gen_id, sizes| {
+                if let Some(dc) = disk_cache
+                    && let Ok(guard) = snap_ref.lock()
+                    && guard.doc_generation == gen_id
+                {
+                    dc.store_page_sizes_async(&guard.cache_id, sizes.clone(), None);
+                }
+                on_done(gen_id, sizes);
+            }),
+        })
+    }
+
+    /// Queue background scanning of document highlights. Invokes `on_done` only if neither
+    /// document generation, highlight mutation sequence, nor unsaved state changed.
+    pub fn list_highlights_async<F>(&self, on_done: F) -> Result<u64>
+    where
+        F: FnOnce(u64, u64, Vec<HighlightDto>) + Send + 'static,
+    {
+        let expected_doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        let expected_highlight_seq = self.highlight_seq.load(Ordering::SeqCst);
+        let disk_cache = self.disk_cache.clone();
+        let snap_ref = Arc::clone(&self.snapshot);
+        self.queue.push_query(QueryCommand::ListHighlightsAsync {
+            expected_doc_gen,
+            expected_highlight_seq,
+            doc_generation: Arc::clone(&self.doc_generation),
+            highlight_seq: Arc::clone(&self.highlight_seq),
+            unsaved_flag: Arc::clone(&self.unsaved_flag),
+            reply: Box::new(move |gen_id, seq_id, hl| {
+                if let Some(dc) = disk_cache
+                    && let Ok(mut guard) = snap_ref.lock()
+                    && guard.doc_generation == gen_id
+                {
+                    guard.cached_highlights = Some(hl.clone());
+                    dc.store_highlights_async(&guard.cache_id, hl.clone());
+                }
+                on_done(gen_id, seq_id, hl);
+            }),
+        })?;
+        Ok(expected_highlight_seq)
+    }
+
+    pub fn highlight_seq(&self) -> u64 {
+        self.highlight_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn content_hash(&self) -> String {
+        self.snapshot
+            .lock()
+            .map(|s| s.content_hash.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn file_stamp(&self) -> DocumentFileStamp {
+        self.snapshot
+            .lock()
+            .map(|s| s.file_stamp)
+            .unwrap_or_default()
+    }
+
+    /// Compute full SHA-256 over the already-loaded shared PDF bytes off the critical path
+    /// without re-reading the file or occupying a Poppler rendering worker.
+    pub fn ensure_content_hash_async<F>(&self, on_ready: F)
+    where
+        F: FnOnce(u64, String) + Send + 'static,
+    {
+        let info = self
+            .snapshot
+            .lock()
+            .ok()
+            .map(|s| {
+                (
+                    s.doc_generation,
+                    s.content_hash.clone(),
+                    s.cache_id.clone(),
+                    Arc::clone(&s.bytes),
+                )
+            });
+        let Some((expected_doc_gen, existing_hash, cache_id, bytes)) = info else {
+            return;
+        };
+        if !existing_hash.is_empty() {
+            on_ready(expected_doc_gen, existing_hash);
+            return;
+        }
+        let snapshot = Arc::clone(&self.snapshot);
+        let doc_generation = Arc::clone(&self.doc_generation);
+        let queue = Arc::clone(&self.queue);
+        let disk_cache = self.disk_cache.clone();
+        let _ = thread::Builder::new()
+            .name("mobi-sha256".into())
+            .spawn(move || {
+                if doc_generation.load(Ordering::SeqCst) != expected_doc_gen {
+                    return;
+                }
+                let hash = compute_file_sha256_bytes(&bytes);
+                if doc_generation.load(Ordering::SeqCst) != expected_doc_gen {
+                    return;
+                }
+                if let Ok(mut guard) = snapshot.lock()
+                    && guard.doc_generation == expected_doc_gen
+                {
+                    guard.content_hash = hash.clone();
+                }
+                if let Some(dc) = disk_cache {
+                    dc.update_doc_hash(&cache_id, Path::new(""), &hash);
+                }
+                let _ = queue.push_control(ControlCommand::UpdateContentHash {
+                    expected_doc_gen,
+                    hash: hash.clone(),
+                });
+                on_ready(expected_doc_gen, hash);
+            });
     }
 
     /// Queue background automatic heading detection at low priority (after visible page renders).
@@ -1198,8 +1638,23 @@ impl PdfEngine {
     where
         F: FnOnce(DocumentOutline) + Send + 'static,
     {
+        let expected_doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        let doc_gen = Arc::clone(&self.doc_generation);
+        let disk_cache = self.disk_cache.clone();
+        let snap_ref = Arc::clone(&self.snapshot);
         self.queue.push_query(QueryCommand::DetectAutoOutline {
-            reply: Box::new(on_done),
+            reply: Box::new(move |outline| {
+                if doc_gen.load(Ordering::SeqCst) == expected_doc_gen {
+                    if let Some(dc) = disk_cache
+                        && let Ok(mut guard) = snap_ref.lock()
+                        && guard.doc_generation == expected_doc_gen
+                    {
+                        guard.cached_outline = Some(outline.clone());
+                        dc.store_outline_async(&guard.cache_id, outline.clone());
+                    }
+                    on_done(outline);
+                }
+            }),
         })
     }
 
@@ -1272,6 +1727,7 @@ impl PdfEngine {
             scale,
             pt_w,
             pt_h,
+            None,
             request_gen,
             doc_gen,
             priority,
@@ -1336,6 +1792,50 @@ impl PdfEngine {
             .unwrap_or(false)
     }
 
+    /// Synchronous cache-only BMP lookup (used for non-blocking fallback image paints).
+    pub fn get_cached_bmp_only(
+        &self,
+        expected_doc_gen: u64,
+        page_index: usize,
+        scale: f64,
+        pt_w: f64,
+        pt_h: f64,
+    ) -> Option<RenderedBmp> {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        if expected_doc_gen != 0 && expected_doc_gen != doc_gen {
+            return None;
+        }
+        let key = make_cache_key(doc_gen, page_index, pt_w, pt_h, scale);
+        self.cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get_bmp(&key))
+            .map(|b| (*b).clone())
+    }
+
+    /// Returns a closest cached scale if and only if the exact target resolution is NOT cached
+    /// while another cached BMP resolution exists for the same page and document generation.
+    pub fn closest_cached_scale(
+        &self,
+        expected_doc_gen: u64,
+        page_index: usize,
+        target_scale: f64,
+        pt_w: f64,
+        pt_h: f64,
+    ) -> Option<f64> {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        if expected_doc_gen != 0 && expected_doc_gen != doc_gen {
+            return None;
+        }
+        let target_key = make_cache_key(doc_gen, page_index, pt_w, pt_h, target_scale);
+        let guard = self.cache.lock().ok()?;
+        if guard.contains(&target_key, RenderFormat::Bmp) {
+            return None;
+        }
+        let (closest_key, _) = guard.get_closest_bmp(&target_key)?;
+        Some((closest_key.width_px as f64) / pt_w.max(1.0))
+    }
+
     /// Non-blocking BMP render for `mobipage://` protocol: checks cache synchronously,
     /// otherwise dispatches across the parallel Poppler worker pool and invokes `on_done`.
     #[allow(clippy::too_many_arguments)]
@@ -1346,6 +1846,35 @@ impl PdfEngine {
         scale: f64,
         pt_w: f64,
         pt_h: f64,
+        request_gen: u64,
+        priority: u8,
+        on_done: F,
+    ) where
+        F: FnOnce(Result<RenderedBmp>) + Send + 'static,
+    {
+        self.render_page_bmp_tile_async(
+            expected_doc_gen,
+            page_index,
+            scale,
+            pt_w,
+            pt_h,
+            None,
+            request_gen,
+            priority,
+            on_done,
+        );
+    }
+
+    /// Non-blocking BMP full-page or tiled render for `mobipage://` protocol.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_bmp_tile_async<F>(
+        &self,
+        expected_doc_gen: u64,
+        page_index: usize,
+        scale: f64,
+        pt_w: f64,
+        pt_h: f64,
+        tile: Option<TileRect>,
         request_gen: u64,
         priority: u8,
         on_done: F,
@@ -1364,7 +1893,7 @@ impl PdfEngine {
             return;
         }
 
-        let key = make_cache_key(doc_gen, page_index, pt_w, pt_h, scale);
+        let key = make_tile_cache_key(doc_gen, page_index, pt_w, pt_h, scale, tile);
         if let Ok(mut guard) = self.cache.lock()
             && let Some(cached) = guard.get_bmp(&key)
         {
@@ -1377,6 +1906,7 @@ impl PdfEngine {
             scale,
             pt_w,
             pt_h,
+            tile,
             request_gen,
             doc_gen,
             priority,
@@ -1385,6 +1915,22 @@ impl PdfEngine {
         ) {
             log::warn!("failed to enqueue async BMP render: {err}");
         }
+    }
+
+    pub fn is_tile_cached(
+        &self,
+        page_index: usize,
+        scale: f64,
+        pt_w: f64,
+        pt_h: f64,
+        tile: TileRect,
+    ) -> bool {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        let key = make_tile_cache_key(doc_gen, page_index, pt_w, pt_h, scale, Some(tile));
+        self.cache
+            .lock()
+            .map(|c| c.contains(&key, RenderFormat::Bmp))
+            .unwrap_or(false)
     }
 
     /// Non-blocking packed-RGBA render for direct `fetch("mobipage://...")`: checks cache
@@ -1428,6 +1974,7 @@ impl PdfEngine {
             scale,
             pt_w,
             pt_h,
+            None,
             request_gen,
             doc_gen,
             priority,
@@ -1446,6 +1993,24 @@ impl PdfEngine {
             return Ok(cached.clone());
         }
 
+        let cache_id = self
+            .snapshot
+            .lock()
+            .ok()
+            .and_then(|s| (s.doc_generation == doc_gen).then(|| s.cache_id.clone()))
+            .unwrap_or_default();
+        if let Some(ref dc) = self.disk_cache
+            && !self.is_page_dirty(page_index)
+            && let Some(l2) = dc.load_page_text(&cache_id, page_index)
+        {
+            if self.doc_generation.load(Ordering::SeqCst) == doc_gen
+                && let Ok(mut guard) = self.text_cache.lock()
+            {
+                guard.put((doc_gen, page_index), l2.clone());
+            }
+            return Ok(l2);
+        }
+
         let (reply, rx) = mpsc::channel();
         self.queue
             .push_query(QueryCommand::GetPageTextLayout { page_index, reply })?;
@@ -1453,10 +2018,13 @@ impl PdfEngine {
             .recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))??;
 
-        if self.doc_generation.load(Ordering::SeqCst) == doc_gen
-            && let Ok(mut guard) = self.text_cache.lock()
-        {
-            guard.put((doc_gen, page_index), layout.clone());
+        if self.doc_generation.load(Ordering::SeqCst) == doc_gen {
+            if let Ok(mut guard) = self.text_cache.lock() {
+                guard.put((doc_gen, page_index), layout.clone());
+            }
+            if let Some(ref dc) = self.disk_cache {
+                dc.store_page_text_async(&cache_id, layout.clone());
+            }
         }
         Ok(layout)
     }
@@ -1469,6 +2037,24 @@ impl PdfEngine {
             return Ok(cached.clone());
         }
 
+        let cache_id = self
+            .snapshot
+            .lock()
+            .ok()
+            .and_then(|s| (s.doc_generation == doc_gen).then(|| s.cache_id.clone()))
+            .unwrap_or_default();
+        if let Some(ref dc) = self.disk_cache
+            && !self.is_page_dirty(page_index)
+            && let Some(l2) = dc.load_page_links(&cache_id, page_index)
+        {
+            if self.doc_generation.load(Ordering::SeqCst) == doc_gen
+                && let Ok(mut guard) = self.links_cache.lock()
+            {
+                guard.insert((doc_gen, page_index), l2.clone());
+            }
+            return Ok(l2);
+        }
+
         let (reply, rx) = mpsc::channel();
         self.queue
             .push_query(QueryCommand::GetPageLinks { page_index, reply })?;
@@ -1476,12 +2062,144 @@ impl PdfEngine {
             .recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))??;
 
-        if self.doc_generation.load(Ordering::SeqCst) == doc_gen
-            && let Ok(mut guard) = self.links_cache.lock()
-        {
-            guard.insert((doc_gen, page_index), dto.clone());
+        if self.doc_generation.load(Ordering::SeqCst) == doc_gen {
+            if let Ok(mut guard) = self.links_cache.lock() {
+                guard.insert((doc_gen, page_index), dto.clone());
+            }
+            if let Some(ref dc) = self.disk_cache {
+                dc.store_page_links_async(&cache_id, dto.clone());
+            }
         }
         Ok(dto)
+    }
+
+    fn is_page_dirty(&self, page_index: usize) -> bool {
+        self.snapshot
+            .lock()
+            .map(|s| s.dirty_pages.contains(&page_index))
+            .unwrap_or(false)
+    }
+
+    /// Incrementally build the contiguous flat normalized text search index in background chunks
+    /// (48 pages per queue turn) so interactive rendering and user queries stay responsive.
+    pub fn start_search_index_async<F>(&self, on_done: Option<F>) -> Result<()>
+    where
+        F: FnOnce(u64) + Send + 'static,
+    {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        let page_count = self.snapshot.lock().map(|s| s.page_sizes.len()).unwrap_or(0);
+        {
+            let Ok(mut idx) = self.search_index.lock() else {
+                return Ok(());
+            };
+            if idx.doc_generation == doc_gen && idx.complete {
+                if let Some(cb) = on_done {
+                    cb(doc_gen);
+                }
+                return Ok(());
+            }
+            if idx.doc_generation != doc_gen {
+                idx.reset(doc_gen, page_count);
+            }
+        }
+        if page_count == 0 {
+            if let Some(cb) = on_done {
+                cb(doc_gen);
+            }
+            return Ok(());
+        }
+        let reply: Option<Box<dyn FnOnce(u64) + Send>> =
+            on_done.map(|cb| Box::new(cb) as Box<dyn FnOnce(u64) + Send>);
+        self.queue.push_query(QueryCommand::BuildSearchChunk {
+            expected_doc_gen: doc_gen,
+            start_page: 0,
+            chunk_size: 48,
+            doc_generation: Arc::clone(&self.doc_generation),
+            search_index: Arc::clone(&self.search_index),
+            queue: Arc::clone(&self.queue),
+            reply,
+        })
+    }
+
+    pub fn is_search_index_complete(&self) -> bool {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        self.search_index
+            .lock()
+            .map(|i| i.doc_generation == doc_gen && i.complete)
+            .unwrap_or(false)
+    }
+
+    /// Search indexed text (plus immediate active-page fallback if background indexing is partial).
+    pub fn search_text(
+        &self,
+        query: &str,
+        active_page: usize,
+        max_results: usize,
+    ) -> Result<Vec<SearchMatch>> {
+        let norm_q = normalize_page_text(query);
+        if norm_q.is_empty() || max_results == 0 {
+            return Ok(Vec::new());
+        }
+
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        let (indexed_hits, is_complete, indexed_pages) = {
+            let guard = self
+                .search_index
+                .lock()
+                .map_err(|_| MobiError::Internal("search index lock poisoned".into()))?;
+            if guard.doc_generation == doc_gen {
+                (
+                    guard.search_indexed(&norm_q, max_results),
+                    guard.complete,
+                    guard.indexed_pages,
+                )
+            } else {
+                (Vec::new(), false, 0)
+            }
+        };
+
+        let mut matches = Vec::with_capacity(indexed_hits.len().min(max_results));
+        for (page, snippet) in indexed_hits {
+            let layout = self.page_text_layout(page)?;
+            let (y_ratio, rects) = locate_query_in_layout(&layout, &norm_q);
+            matches.push(SearchMatch {
+                page,
+                snippet,
+                y_ratio,
+                rects,
+            });
+        }
+
+        // Incremental fallback: if indexing hasn't reached `active_page` yet, search it immediately.
+        if !is_complete
+            && active_page >= indexed_pages
+            && matches.len() < max_results
+            && !matches.iter().any(|m| m.page == active_page)
+            && let Ok(layout) = self.page_text_layout(active_page)
+        {
+            let page_str: String = layout
+                .spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let norm_page = normalize_page_text(&page_str);
+            if norm_page.contains(&norm_q) {
+                let (y_ratio, rects) = locate_query_in_layout(&layout, &norm_q);
+                matches.insert(
+                    0,
+                    SearchMatch {
+                        page: active_page,
+                        snippet: query.trim().to_string(),
+                        y_ratio,
+                        rects,
+                    },
+                );
+                matches.truncate(max_results);
+            }
+        }
+
+        Ok(matches)
     }
 
     pub fn add_highlight(
@@ -1594,11 +2312,24 @@ fn make_cache_key(
 ) -> RenderCacheKey {
     let width_px = ((pt_w * scale).round() as i32).clamp(1, 8192) as u32;
     let height_px = ((pt_h * scale).round() as i32).clamp(1, 8192) as u32;
-    RenderCacheKey {
-        doc_generation,
-        page_index,
-        width_px,
-        height_px,
+    RenderCacheKey::full(doc_generation, page_index, width_px, height_px)
+}
+
+fn make_tile_cache_key(
+    doc_generation: u64,
+    page_index: usize,
+    pt_w: f64,
+    pt_h: f64,
+    scale: f64,
+    tile: Option<TileRect>,
+) -> RenderCacheKey {
+    match tile {
+        Some(t) => {
+            let width_px = ((pt_w * scale).round() as i32).clamp(1, MAX_RASTER_DIM_PX as i32) as u32;
+            let height_px = ((pt_h * scale).round() as i32).clamp(1, MAX_RASTER_DIM_PX as i32) as u32;
+            RenderCacheKey::tiled(doc_generation, page_index, width_px, height_px, t)
+        }
+        None => make_cache_key(doc_generation, page_index, pt_w, pt_h, scale),
     }
 }
 
@@ -1611,9 +2342,12 @@ fn run_primary_worker(
     cache: Arc<Mutex<BoundedRenderCache>>,
     text_cache: Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
+    disk_cache: Option<Arc<DiskCache>>,
+    search_index: Arc<Mutex<FlatTextIndex>>,
     snapshot: Arc<Mutex<PdfSnapshot>>,
     doc_generation: Arc<AtomicU64>,
     render_generation: Arc<AtomicU64>,
+    highlight_seq: Arc<AtomicU64>,
     self_write_guard: Arc<Mutex<Option<Instant>>>,
     unsaved_flag: Arc<AtomicBool>,
 ) {
@@ -1624,13 +2358,51 @@ fn run_primary_worker(
             PrimaryTask::Control(cmd) => match cmd {
                 ControlCommand::GetMetadata { reply } => {
                     let doc_gen = doc_generation.load(Ordering::SeqCst);
-                    let _ = reply.send(Ok(build_metadata(
+                    let page_count = doc.n_pages().max(0) as usize;
+                    let cached_sizes = snapshot.lock().ok().and_then(|s| {
+                        if s.doc_generation == doc_gen && s.page_sizes.len() == page_count {
+                            Some((s.page_sizes.clone(), s.sizes_exact))
+                        } else {
+                            None
+                        }
+                    });
+                    let (page_sizes, sizes_exact) =
+                        cached_sizes.unwrap_or_else(|| collect_initial_page_sizes(&doc, 0));
+                    let _ = reply.send(Ok(build_metadata_from_sizes(
                         &path,
                         &doc,
+                        page_sizes,
+                        sizes_exact,
                         &content_hash,
                         doc_gen,
                         has_unsaved,
                     )));
+                }
+                ControlCommand::UpdateContentHash {
+                    expected_doc_gen,
+                    hash,
+                } => {
+                    if doc_generation.load(Ordering::SeqCst) == expected_doc_gen {
+                        content_hash = hash;
+                    }
+                }
+                ControlCommand::EnsurePageSize { page_index, reply } => {
+                    let doc_gen = doc_generation.load(Ordering::SeqCst);
+                    let res = match doc.page(page_index as i32) {
+                        Some(page) => {
+                            let (width, height) = page.size();
+                            let sz = PageSize { width, height };
+                            if let Ok(mut guard) = snapshot.lock()
+                                && guard.doc_generation == doc_gen
+                                && page_index < guard.page_sizes.len()
+                            {
+                                guard.page_sizes[page_index] = sz.clone();
+                            }
+                            Ok(sz)
+                        }
+                        None => Err(MobiError::PageOutOfRange(page_index)),
+                    };
+                    let _ = reply.send(res);
                 }
                 ControlCommand::GetOutline { reply } => {
                     let outline = extract_outline(&doc);
@@ -1663,11 +2435,16 @@ fn run_primary_worker(
                                 |()| {
                                     has_unsaved = true;
                                     unsaved_flag.store(true, Ordering::SeqCst);
+                                    highlight_seq.fetch_add(1, Ordering::SeqCst);
                                     if let Ok(mut guard) = cache.lock() {
                                         guard.invalidate_page(page_index);
                                     }
                                     if let Ok(mut guard) = snapshot.lock() {
                                         guard.dirty_pages.insert(page_index);
+                                        guard.cached_highlights = None;
+                                        if let Some(ref dc) = disk_cache {
+                                            dc.invalidate_highlights(&guard.cache_id);
+                                        }
                                     }
                                     true
                                 },
@@ -1678,7 +2455,15 @@ fn run_primary_worker(
                     let _ = reply.send(res);
                 }
                 ControlCommand::ListHighlights { reply } => {
-                    let _ = reply.send(Ok(list_document_highlights(&doc)));
+                    let hl = list_document_highlights(&doc);
+                    if !has_unsaved
+                        && let Some(ref dc) = disk_cache
+                        && let Ok(mut guard) = snapshot.lock()
+                    {
+                        guard.cached_highlights = Some(hl.clone());
+                        dc.store_highlights_async(&guard.cache_id, hl.clone());
+                    }
+                    let _ = reply.send(Ok(hl));
                 }
                 ControlCommand::RemoveHighlight {
                     page_index,
@@ -1691,11 +2476,16 @@ fn run_primary_worker(
                                 if removed {
                                     has_unsaved = true;
                                     unsaved_flag.store(true, Ordering::SeqCst);
+                                    highlight_seq.fetch_add(1, Ordering::SeqCst);
                                     if let Ok(mut guard) = cache.lock() {
                                         guard.invalidate_page(page_index);
                                     }
                                     if let Ok(mut guard) = snapshot.lock() {
                                         guard.dirty_pages.insert(page_index);
+                                        guard.cached_highlights = None;
+                                        if let Some(ref dc) = disk_cache {
+                                            dc.invalidate_highlights(&guard.cache_id);
+                                        }
                                     }
                                 }
                             },
@@ -1710,18 +2500,50 @@ fn run_primary_worker(
                             content_hash = hash;
                             has_unsaved = false;
                             unsaved_flag.store(false, Ordering::SeqCst);
-                            if let Ok(mut guard) = snapshot.lock() {
-                                guard.bytes = new_bytes;
+                            highlight_seq.fetch_add(1, Ordering::SeqCst);
+                            let doc_gen = doc_generation.load(Ordering::SeqCst);
+                            let cached_sizes = if let Ok(mut guard) = snapshot.lock() {
+                                guard.bytes = Arc::clone(&new_bytes);
+                                guard.content_hash = content_hash.clone();
+                                if let Ok(meta) = std::fs::metadata(&path) {
+                                    guard.file_stamp = DocumentFileStamp::from_metadata(&meta);
+                                }
                                 guard.snapshot_version += 1;
                                 guard.dirty_pages.clear();
-                            }
-                            let doc_gen = doc_generation.load(Ordering::SeqCst);
-                            build_metadata(&path, &doc, &content_hash, doc_gen, false)
+                                guard.cached_highlights = None;
+                                if let Some(ref dc) = disk_cache {
+                                    dc.update_doc_hash(&guard.cache_id, &path, &content_hash);
+                                    let saved_hl = list_document_highlights(&doc);
+                                    guard.cached_highlights = Some(saved_hl.clone());
+                                    dc.store_highlights_async(&guard.cache_id, saved_hl);
+                                }
+                                if guard.doc_generation == doc_gen
+                                    && guard.page_sizes.len() == doc.n_pages().max(0) as usize
+                                {
+                                    Some((guard.page_sizes.clone(), guard.sizes_exact))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let (page_sizes, sizes_exact) = cached_sizes
+                                .unwrap_or_else(|| collect_initial_page_sizes(&doc, 0));
+                            build_metadata_from_sizes(
+                                &path,
+                                &doc,
+                                page_sizes,
+                                sizes_exact,
+                                &content_hash,
+                                doc_gen,
+                                false,
+                            )
                         },
                     );
                     let _ = reply.send(res);
                 }
                 ControlCommand::DiscardUnsaved { reply } => {
+                    highlight_seq.fetch_add(1, Ordering::SeqCst);
                     let res = reload_doc_inner(
                         &path,
                         &mut doc,
@@ -1729,15 +2551,19 @@ fn run_primary_worker(
                         &cache,
                         &text_cache,
                         &links_cache,
+                        &disk_cache,
+                        &search_index,
                         &snapshot,
                         &queue,
                         &doc_generation,
                         &mut has_unsaved,
                         &unsaved_flag,
+                        true,
                     );
                     let _ = reply.send(res);
                 }
                 ControlCommand::ReloadFromDisk { reply } => {
+                    highlight_seq.fetch_add(1, Ordering::SeqCst);
                     let res = reload_doc_inner(
                         &path,
                         &mut doc,
@@ -1745,15 +2571,19 @@ fn run_primary_worker(
                         &cache,
                         &text_cache,
                         &links_cache,
+                        &disk_cache,
+                        &search_index,
                         &snapshot,
                         &queue,
                         &doc_generation,
                         &mut has_unsaved,
                         &unsaved_flag,
+                        true,
                     );
                     let _ = reply.send(res);
                 }
                 ControlCommand::SwitchDocument { new_path, reply } => {
+                    highlight_seq.fetch_add(1, Ordering::SeqCst);
                     let res = switch_doc_inner(
                         &mut path,
                         new_path,
@@ -1762,6 +2592,8 @@ fn run_primary_worker(
                         &cache,
                         &text_cache,
                         &links_cache,
+                        &disk_cache,
+                        &search_index,
                         &snapshot,
                         &queue,
                         &doc_generation,
@@ -1874,6 +2706,116 @@ fn execute_query_task(doc: &poppler::Document, query: QueryCommand) {
             trim_os_heap();
             reply(outline);
         }
+        QueryCommand::CollectAllPageSizes {
+            center_page,
+            expected_doc_gen,
+            snapshot,
+            doc_generation,
+            queue,
+            reply,
+        } => {
+            let page_count = doc.n_pages().max(0) as usize;
+            let mut sizes = vec![
+                PageSize {
+                    width: 612.0,
+                    height: 792.0,
+                };
+                page_count
+            ];
+            let mut aborted = false;
+            for (step, idx) in CenterOutIter::new(center_page, page_count).enumerate() {
+                if step % 32 == 0 && doc_generation.load(Ordering::SeqCst) != expected_doc_gen {
+                    aborted = true;
+                    break;
+                }
+                let (width, height) = doc
+                    .page(idx as i32)
+                    .map(|p| p.size())
+                    .unwrap_or((612.0, 792.0));
+                sizes[idx] = PageSize { width, height };
+            }
+            if aborted || doc_generation.load(Ordering::SeqCst) != expected_doc_gen {
+                return;
+            }
+            if let Ok(mut guard) = snapshot.lock()
+                && guard.doc_generation == expected_doc_gen
+            {
+                guard.page_sizes = sizes.clone();
+                guard.sizes_exact = true;
+            }
+            queue.update_center_out_page_sizes(expected_doc_gen, &sizes);
+            reply(expected_doc_gen, sizes);
+        }
+        QueryCommand::ListHighlightsAsync {
+            expected_doc_gen,
+            expected_highlight_seq,
+            doc_generation,
+            highlight_seq,
+            unsaved_flag,
+            reply,
+        } => {
+            if unsaved_flag.load(Ordering::SeqCst)
+                || doc_generation.load(Ordering::SeqCst) != expected_doc_gen
+                || highlight_seq.load(Ordering::SeqCst) != expected_highlight_seq
+            {
+                return;
+            }
+            let highlights = list_document_highlights(doc);
+            if unsaved_flag.load(Ordering::SeqCst)
+                || doc_generation.load(Ordering::SeqCst) != expected_doc_gen
+                || highlight_seq.load(Ordering::SeqCst) != expected_highlight_seq
+            {
+                return;
+            }
+            reply(expected_doc_gen, expected_highlight_seq, highlights);
+        }
+        QueryCommand::BuildSearchChunk {
+            expected_doc_gen,
+            start_page,
+            chunk_size,
+            doc_generation,
+            search_index,
+            queue,
+            reply,
+        } => {
+            let page_count = doc.n_pages().max(0) as usize;
+            let end_page = (start_page + chunk_size).min(page_count);
+            let mut extracted = Vec::with_capacity(end_page.saturating_sub(start_page));
+            for (step, idx) in (start_page..end_page).enumerate() {
+                if step % 16 == 0 && doc_generation.load(Ordering::SeqCst) != expected_doc_gen {
+                    return;
+                }
+                let raw = doc
+                    .page(idx as i32)
+                    .and_then(|p| p.text())
+                    .map(|g| g.to_string())
+                    .unwrap_or_default();
+                extracted.push((idx, raw));
+            }
+            if doc_generation.load(Ordering::SeqCst) != expected_doc_gen {
+                return;
+            }
+            if let Ok(mut guard) = search_index.lock()
+                && guard.doc_generation == expected_doc_gen
+            {
+                for (idx, raw) in &extracted {
+                    guard.push_page_raw(*idx, raw);
+                }
+            }
+            if end_page < page_count {
+                let _ = queue.push_query(QueryCommand::BuildSearchChunk {
+                    expected_doc_gen,
+                    start_page: end_page,
+                    chunk_size,
+                    doc_generation,
+                    search_index,
+                    queue: Arc::clone(&queue),
+                    reply,
+                });
+            } else if let Some(cb) = reply {
+                cb(expected_doc_gen);
+            }
+        }
     }
 }
 
@@ -1959,7 +2901,7 @@ fn execute_render_task(
         return;
     }
 
-    let is_bmp = render.key.4 == RenderFormat::Bmp.tag();
+    let is_bmp = render.key.1 == RenderFormat::Bmp.tag();
     let Some(page) = doc.page(render.page_index as i32) else {
         let extra = guard.queue.take_in_flight_waiters(&guard.key);
         guard.completed = true;
@@ -1977,12 +2919,13 @@ fn execute_render_task(
     };
 
     let (pt_w, pt_h) = page.size();
-    let key = make_cache_key(
+    let key = make_tile_cache_key(
         current_doc_gen,
         render.page_index,
         pt_w,
         pt_h,
         render.scale,
+        render.tile,
     );
 
     if is_bmp {
@@ -1995,7 +2938,10 @@ fn execute_render_task(
             deliver_bmp_waiters(all, &Ok((*hit).clone()));
             return;
         }
-        let rendered = render_page_bmp(&page, render.scale);
+        let rendered = match render.tile {
+            Some(tile) => render_page_bmp_tile(&page, render.scale, tile),
+            None => render_page_bmp(&page, render.scale),
+        };
         let extra = guard.queue.take_in_flight_waiters(&guard.key);
         guard.completed = true;
         let all_waiters: Vec<_> = render.waiters.into_iter().chain(extra).collect();
@@ -2067,6 +3013,8 @@ fn switch_doc_inner(
     cache: &Arc<Mutex<BoundedRenderCache>>,
     text_cache: &Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: &Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
+    disk_cache: &Option<Arc<DiskCache>>,
+    search_index: &Arc<Mutex<FlatTextIndex>>,
     snapshot: &Arc<Mutex<PdfSnapshot>>,
     queue: &Arc<WorkQueue>,
     doc_generation: &Arc<AtomicU64>,
@@ -2081,11 +3029,14 @@ fn switch_doc_inner(
         cache,
         text_cache,
         links_cache,
+        disk_cache,
+        search_index,
         snapshot,
         queue,
         doc_generation,
         has_unsaved,
         unsaved_flag,
+        false,
     )?;
     *path = canonical;
     Ok(outcome)
@@ -2099,25 +3050,77 @@ fn reload_doc_inner(
     cache: &Arc<Mutex<BoundedRenderCache>>,
     text_cache: &Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: &Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
+    disk_cache: &Option<Arc<DiskCache>>,
+    search_index: &Arc<Mutex<FlatTextIndex>>,
     snapshot: &Arc<Mutex<PdfSnapshot>>,
     queue: &Arc<WorkQueue>,
     doc_generation: &Arc<AtomicU64>,
     has_unsaved: &mut bool,
     unsaved_flag: &Arc<AtomicBool>,
+    invalidate_disk_entry: bool,
 ) -> Result<ReloadOutcome> {
-    let (new_doc, new_hash, new_bytes) = open_poppler_document_with_bytes(path)?;
+    if invalidate_disk_entry && let Some(dc) = disk_cache {
+        let old_id = snapshot
+            .lock()
+            .map(|s| s.cache_id.clone())
+            .unwrap_or_default();
+        dc.invalidate_document(path, &old_id);
+    }
+
+    let (new_doc, mut new_hash, new_bytes, new_stamp) =
+        open_poppler_document_with_bytes_fast(path)?;
     *doc = new_doc;
-    *content_hash = new_hash;
     *has_unsaved = false;
     unsaved_flag.store(false, Ordering::SeqCst);
     let new_gen = doc_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let new_sizes = collect_page_sizes(doc);
+    let (mut new_sizes, mut sizes_exact) = collect_initial_page_sizes(doc, 0);
+    let page_count = new_sizes.len();
+    let title = doc
+        .title()
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+
+    let mut new_cache_id = String::new();
+    let mut cached_outline = None;
+    let mut cached_highlights = None;
+    if let Some(dc) = disk_cache {
+        let (id, maybe_cached) = dc.prepare_document(
+            path,
+            new_stamp.file_size,
+            new_stamp.modified_nanos,
+            &new_hash,
+            page_count,
+            title.clone(),
+        );
+        new_cache_id = id;
+        if let Some(cached) = maybe_cached {
+            if !cached.page_sizes.is_empty() && cached.page_sizes.len() == page_count {
+                new_sizes = cached.page_sizes;
+                sizes_exact = true;
+            }
+            cached_outline = cached.outline;
+            cached_highlights = cached.highlights;
+            if new_hash.is_empty() && !cached.content_sha256.is_empty() {
+                new_hash = cached.content_sha256;
+            }
+        } else if sizes_exact {
+            dc.store_page_sizes_async(&new_cache_id, new_sizes.clone(), title);
+        }
+    }
+
+    *content_hash = new_hash.clone();
     queue.clear_center_out();
     if let Ok(mut guard) = snapshot.lock() {
         guard.doc_generation = new_gen;
         guard.snapshot_version += 1;
         guard.bytes = new_bytes;
-        guard.page_sizes = new_sizes;
+        guard.content_hash = new_hash;
+        guard.file_stamp = new_stamp;
+        guard.cache_id = new_cache_id.clone();
+        guard.page_sizes = new_sizes.clone();
+        guard.sizes_exact = sizes_exact;
+        guard.cached_outline = cached_outline.clone();
+        guard.cached_highlights = cached_highlights;
         guard.dirty_pages.clear();
     }
     if let Ok(mut guard) = cache.lock() {
@@ -2129,8 +3132,28 @@ fn reload_doc_inner(
     if let Ok(mut guard) = links_cache.lock() {
         guard.clear();
     }
-    let metadata = build_metadata(path, doc, content_hash, new_gen, false);
-    let outline = extract_outline(doc);
+    if let Ok(mut idx) = search_index.lock() {
+        idx.reset(new_gen, page_count);
+    }
+    let metadata = build_metadata_from_sizes(
+        path,
+        doc,
+        new_sizes,
+        sizes_exact,
+        content_hash,
+        new_gen,
+        false,
+    );
+    let outline = match cached_outline {
+        Some(o) => o,
+        None => {
+            let computed = extract_outline(doc);
+            if let Some(dc) = disk_cache {
+                dc.store_outline_async(&new_cache_id, computed.clone());
+            }
+            computed
+        }
+    };
     trim_os_heap();
     Ok(ReloadOutcome { metadata, outline })
 }
@@ -2198,13 +3221,39 @@ pub fn open_poppler_document(path: &Path) -> Result<(poppler::Document, String)>
 pub fn open_poppler_document_with_bytes(
     path: &Path,
 ) -> Result<(poppler::Document, String, Arc<Vec<u8>>)> {
-    let (shared, hash) = read_and_validate_pdf_bytes(path)?;
+    let (shared, hash, _) = read_and_validate_pdf_bytes(path, false)?;
     let doc = open_doc_from_shared(path, Arc::clone(&shared))?;
     Ok((doc, hash, shared))
 }
 
-fn read_and_validate_pdf_bytes(path: &Path) -> Result<(Arc<Vec<u8>>, String)> {
-    let bytes = std::fs::read(path).map_err(|source| MobiError::Io {
+fn open_poppler_document_with_bytes_fast(
+    path: &Path,
+) -> Result<(poppler::Document, String, Arc<Vec<u8>>, DocumentFileStamp)> {
+    let (shared, hash, stamp) = read_and_validate_pdf_bytes_fast(path)?;
+    let doc = open_doc_from_shared(path, Arc::clone(&shared))?;
+    Ok((doc, hash, shared, stamp))
+}
+
+fn read_and_validate_pdf_bytes_fast(
+    path: &Path,
+) -> Result<(Arc<Vec<u8>>, String, DocumentFileStamp)> {
+    read_and_validate_pdf_bytes(path, true)
+}
+
+fn read_and_validate_pdf_bytes(
+    path: &Path,
+    defer_large_hash: bool,
+) -> Result<(Arc<Vec<u8>>, String, DocumentFileStamp)> {
+    let mut file = File::open(path).map_err(|source| MobiError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let stamp = file
+        .metadata()
+        .map(|m| DocumentFileStamp::from_metadata(&m))
+        .unwrap_or_default();
+    let mut bytes = Vec::with_capacity(stamp.file_size as usize);
+    file.read_to_end(&mut bytes).map_err(|source| MobiError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -2224,8 +3273,12 @@ fn read_and_validate_pdf_bytes(path: &Path) -> Result<(Arc<Vec<u8>>, String)> {
         });
     }
 
-    let hash = compute_file_sha256_bytes(&bytes);
-    Ok((Arc::new(bytes), hash))
+    let hash = if defer_large_hash && bytes.len() > DEFERRED_SHA256_THRESHOLD_BYTES {
+        String::new()
+    } else {
+        compute_file_sha256_bytes(&bytes)
+    };
+    Ok((Arc::new(bytes), hash, stamp))
 }
 
 fn open_doc_from_shared(path: &Path, shared: Arc<Vec<u8>>) -> Result<poppler::Document> {
@@ -2290,14 +3343,52 @@ fn collect_page_sizes(doc: &poppler::Document) -> Vec<PageSize> {
     page_sizes
 }
 
-fn build_metadata(
+fn collect_initial_page_sizes(doc: &poppler::Document, focus_page: usize) -> (Vec<PageSize>, bool) {
+    let page_count = doc.n_pages().max(0) as usize;
+    if page_count <= LAZY_SCAN_PAGE_THRESHOLD {
+        return (collect_page_sizes(doc), true);
+    }
+
+    let focus = focus_page.min(page_count - 1);
+    let mid = page_count / 2;
+    let sample_size = |idx: usize| -> PageSize {
+        let (width, height) = doc
+            .page(idx as i32)
+            .map(|p| p.size())
+            .unwrap_or((612.0, 792.0));
+        PageSize { width, height }
+    };
+
+    let s0 = sample_size(0);
+    let s_focus = if focus == 0 {
+        s0.clone()
+    } else {
+        sample_size(focus)
+    };
+    let s_mid = if mid == 0 {
+        s0.clone()
+    } else if mid == focus {
+        s_focus.clone()
+    } else {
+        sample_size(mid)
+    };
+
+    let mut sizes = vec![s_focus.clone(); page_count];
+    sizes[0] = s0;
+    sizes[focus] = s_focus;
+    sizes[mid] = s_mid;
+    (sizes, false)
+}
+
+fn build_metadata_from_sizes(
     path: &Path,
     doc: &poppler::Document,
+    page_sizes: Vec<PageSize>,
+    sizes_exact: bool,
     content_hash: &str,
     generation: u64,
     has_unsaved_changes: bool,
 ) -> DocumentMetadata {
-    let page_sizes = collect_page_sizes(doc);
     let page_count = page_sizes.len();
 
     let file_name = path
@@ -2315,6 +3406,7 @@ fn build_metadata(
             .filter(|s| !s.trim().is_empty()),
         page_count,
         page_sizes,
+        sizes_exact,
         content_hash: content_hash.to_string(),
         generation,
         has_unsaved_changes,

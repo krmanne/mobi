@@ -8,7 +8,7 @@ use crate::error::{MobiError, Result};
 use crate::keybinds::HighlightColor;
 
 /// Serializable metadata for a PDF highlight annotation displayed in the Highlights sidebar.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HighlightDto {
     pub page: usize,
     pub highlight_index: usize,
@@ -27,7 +27,7 @@ pub struct TopDownRect {
     pub y2: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextWordSpan {
     pub text: String,
     pub line_id: usize,
@@ -37,7 +37,7 @@ pub struct TextWordSpan {
     pub y2: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageTextLayout {
     pub page: usize,
     pub width: f64,

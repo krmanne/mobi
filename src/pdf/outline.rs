@@ -3,17 +3,17 @@ use std::ffi::CStr;
 
 use glib::translate::ToGlibPtr;
 use poppler::ffi as pffi;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Distinguishes native PDF outline metadata from heuristic heading detection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutlineSource {
     PdfOutline,
     AutoDetected,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutlineNode {
     pub title: String,
     pub page: usize,
@@ -22,7 +22,7 @@ pub struct OutlineNode {
     pub children: Vec<OutlineNode>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentOutline {
     pub source: OutlineSource,
     pub items: Vec<OutlineNode>,

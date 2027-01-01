@@ -25,7 +25,7 @@ pub struct PdfLink {
     pub target: LinkTarget,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageLinksDto {
     pub page: usize,
     pub width: f64,
