@@ -224,7 +224,9 @@ type FitMode = "none" | "width" | "height";
 interface PageSlotState {
   index: number;
   element: HTMLDivElement;
-  canvas: HTMLCanvasElement | null;
+  canvas: HTMLImageElement | null;
+  pendingImg: HTMLImageElement | null;
+  activeRenderPromise: Promise<void> | null;
   textLayer: HTMLDivElement | null;
   linkLayer: HTMLDivElement | null;
   linksData: PageLinksDto | null;
@@ -583,6 +585,11 @@ class MobiViewer {
       this.handlePdfReloaded(ev.payload);
     });
 
+    void listen<DocumentOutline>("outline-updated", (ev) => {
+      this.outline = ev.payload;
+      this.renderOutline();
+    });
+
     void listen<KeybindReloadReport>("keybinds-reloaded", (ev) => {
       const rep = ev.payload;
       this.updateSingleBindingMap(rep.single_bindings ?? []);
@@ -828,9 +835,12 @@ class MobiViewer {
           slot.visible = entry.isIntersecting;
           if (entry.isIntersecting) {
             const prio = slot.index === this.currentPage ? 0 : 1;
-            void this.ensurePageRendered(slot, false, prio);
-            void this.ensureTextLayer(slot.index);
-            void this.ensureLinkLayer(slot.index);
+            void this.ensurePageRendered(slot, false, prio).then(() => {
+              if (slot.visible) {
+                void this.ensureTextLayer(slot.index);
+                void this.ensureLinkLayer(slot.index);
+              }
+            });
           } else {
             this.releaseOffscreenResources(slot);
           }
@@ -857,6 +867,8 @@ class MobiViewer {
         index: i,
         element: el,
         canvas: null,
+        pendingImg: null,
+        activeRenderPromise: null,
         textLayer: null,
         linkLayer: null,
         linksData: null,
@@ -875,7 +887,7 @@ class MobiViewer {
     this.pagesContainer.appendChild(frag);
   }
 
-  private async ensurePageRendered(
+  private ensurePageRendered(
     slot: PageSlotState,
     force = false,
     priority = 1
@@ -889,76 +901,74 @@ class MobiViewer {
       slot.renderedDocGen === this.metadata.generation &&
       Math.abs(slot.renderedScale - targetScale) < 0.005
     ) {
-      return;
+      return Promise.resolve();
     }
 
     const reqGen = this.renderGen;
-    if (!force && slot.activeRenderGen === reqGen) {
-      return;
+    if (!force && slot.activeRenderGen === reqGen && slot.activeRenderPromise) {
+      return slot.activeRenderPromise;
     }
     slot.activeRenderGen = reqGen;
-    const sz = this.metadata.page_sizes[slot.index] ?? { width: 612, height: 792 };
-
-    try {
-      const payload = await invoke<unknown>("render_page", {
-        pageIndex: slot.index,
-        scale: targetScale,
-        widthPt: sz.width,
-        heightPt: sz.height,
-        renderGen: reqGen,
-        priority,
-      });
-
-      if (reqGen !== this.renderGen || (!slot.visible && !force)) {
-        return;
-      }
-
-      let buf: ArrayBuffer;
-      if (payload instanceof ArrayBuffer) {
-        buf = payload;
-      } else if (ArrayBuffer.isView(payload)) {
-        const viewBytes = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
-        buf = viewBytes.slice().buffer;
-      } else if (Array.isArray(payload)) {
-        buf = new Uint8Array(payload as number[]).buffer;
-      } else {
-        throw new Error(`Unexpected render_page payload: ${typeof payload}`);
-      }
-
-      const view = new DataView(buf);
-      const w = view.getUint32(0, true);
-      const h = view.getUint32(4, true);
-      const rgba = new Uint8ClampedArray(buf, 8);
-
-      // Double-buffered swap: draw into a fresh canvas before replacing the old one
-      // so there is zero blanking or flicker during zoom transitions.
-      const nextCanvas = document.createElement("canvas");
-      nextCanvas.className = "page-canvas";
-      nextCanvas.width = w;
-      nextCanvas.height = h;
-      const ctx = nextCanvas.getContext("2d");
-      if (ctx) {
-        ctx.putImageData(new ImageData(rgba, w, h), 0, 0);
-      }
-
-      const prevCanvas = slot.canvas;
-      slot.element.prepend(nextCanvas);
-      if (prevCanvas && prevCanvas !== nextCanvas) {
-        prevCanvas.width = 0;
-        prevCanvas.height = 0;
-        prevCanvas.remove();
-      }
-      slot.canvas = nextCanvas;
-      slot.renderedScale = targetScale;
-      slot.renderedDocGen = this.metadata.generation;
-    } catch (err) {
-      const msg = String(err);
-      if (!msg.includes("stale render cancelled")) {
-        console.error("render_page error:", err);
-        void invoke("report_frontend_error", { message: `render_page(${slot.index}): ${msg}` }).catch(() => {});
-        this.showToast(`Render error (p.${slot.index + 1}): ${msg}`, "error", 5000);
-      }
+    if (slot.pendingImg) {
+      slot.pendingImg.src = "";
+      slot.pendingImg = null;
     }
+
+    const sz = this.metadata.page_sizes[slot.index] ?? { width: 612, height: 792 };
+    const scaleMicros = Math.max(1, Math.round(targetScale * 1_000_000));
+    const wPtMilli = Math.max(1, Math.round(sz.width * 1_000));
+    const hPtMilli = Math.max(1, Math.round(sz.height * 1_000));
+    const url = `mobipage://localhost/p/${this.metadata.generation}/${slot.index}/${scaleMicros}/${wPtMilli}/${hPtMilli}/${reqGen}/${priority}`;
+
+    const nextImg = document.createElement("img");
+    nextImg.className = "page-canvas";
+    nextImg.decoding = "async";
+    nextImg.draggable = false;
+    slot.pendingImg = nextImg;
+
+    const task = (async () => {
+      try {
+        nextImg.src = url;
+        await nextImg.decode();
+
+        const nearViewport = slot.visible || Math.abs(slot.index - this.currentPage) <= 1;
+        if (slot.pendingImg !== nextImg || reqGen !== this.renderGen || (!nearViewport && !force)) {
+          nextImg.src = "";
+          if (slot.pendingImg === nextImg) {
+            slot.pendingImg = null;
+          }
+          if (slot.activeRenderGen === reqGen) {
+            slot.activeRenderGen = 0;
+          }
+          return;
+        }
+        slot.pendingImg = null;
+
+        const prevImg = slot.canvas;
+        slot.element.prepend(nextImg);
+        if (prevImg && prevImg !== nextImg) {
+          prevImg.src = "";
+          prevImg.remove();
+        }
+        slot.canvas = nextImg;
+        slot.renderedScale = targetScale;
+        slot.renderedDocGen = this.metadata.generation;
+      } catch {
+        if (slot.pendingImg === nextImg) {
+          slot.pendingImg = null;
+        }
+        if (slot.activeRenderGen === reqGen) {
+          slot.activeRenderGen = 0;
+        }
+      } finally {
+        if (slot.activeRenderPromise === task) {
+          slot.activeRenderPromise = null;
+        }
+      }
+    })();
+
+    slot.activeRenderPromise = task;
+    return task;
   }
 
   private renderVisibleAndAdjacent(): void {
@@ -981,9 +991,12 @@ class MobiViewer {
     );
     for (const slot of visibleSlots) {
       const prio = slot.index === this.currentPage ? 0 : 1;
-      void this.ensurePageRendered(slot, false, prio);
-      void this.ensureTextLayer(slot.index);
-      void this.ensureLinkLayer(slot.index);
+      void this.ensurePageRendered(slot, false, prio).then(() => {
+        if (slot.visible) {
+          void this.ensureTextLayer(slot.index);
+          void this.ensureLinkLayer(slot.index);
+        }
+      });
     }
 
     const nextIdx = this.currentPage + 1;
@@ -997,9 +1010,13 @@ class MobiViewer {
   }
 
   private disposeSlotResources(slot: PageSlotState): void {
+    if (slot.pendingImg) {
+      slot.pendingImg.src = "";
+      slot.pendingImg = null;
+    }
+    slot.activeRenderPromise = null;
     if (slot.canvas) {
-      slot.canvas.width = 0;
-      slot.canvas.height = 0;
+      slot.canvas.src = "";
       slot.canvas.remove();
       slot.canvas = null;
       slot.renderedScale = 0;
@@ -1018,12 +1035,19 @@ class MobiViewer {
 
   private releaseOffscreenResources(slot: PageSlotState): void {
     const dist = Math.abs(slot.index - this.currentPage);
-    if (dist > 2 && slot.canvas) {
-      slot.canvas.width = 0;
-      slot.canvas.height = 0;
-      slot.canvas.remove();
-      slot.canvas = null;
-      slot.renderedScale = 0;
+    if (dist > 2) {
+      if (slot.pendingImg) {
+        slot.pendingImg.src = "";
+        slot.pendingImg = null;
+      }
+      slot.activeRenderPromise = null;
+      slot.activeRenderGen = 0;
+      if (slot.canvas) {
+        slot.canvas.src = "";
+        slot.canvas.remove();
+        slot.canvas = null;
+        slot.renderedScale = 0;
+      }
     }
     if (dist > 3) {
       if (slot.textLayer) {
@@ -1939,12 +1963,18 @@ class MobiViewer {
         slot.linkLayer.remove();
         slot.linkLayer = null;
       }
-      if (!slot.visible && slot.canvas) {
-        slot.canvas.width = 0;
-        slot.canvas.height = 0;
-        slot.canvas.remove();
-        slot.canvas = null;
-        slot.renderedScale = 0;
+      if (!slot.visible) {
+        if (slot.pendingImg) {
+          slot.pendingImg.src = "";
+          slot.pendingImg = null;
+        }
+        slot.activeRenderPromise = null;
+        if (slot.canvas) {
+          slot.canvas.src = "";
+          slot.canvas.remove();
+          slot.canvas = null;
+          slot.renderedScale = 0;
+        }
       }
     }
   }

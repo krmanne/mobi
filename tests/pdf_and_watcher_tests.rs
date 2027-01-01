@@ -304,3 +304,74 @@ fn zoom_render_cache_enforces_byte_budget_and_cancels_stale_generations() {
     let _ = engine.reload_from_disk().unwrap();
     assert_eq!(engine.cache_bytes(), 0);
 }
+
+#[test]
+fn async_bmp_pipeline_matches_rgba_pixels_and_defers_auto_outline() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("async_bmp.pdf");
+    std::fs::write(&pdf_path, build_sample_pdf(false, 4, "AsyncBmp")).unwrap();
+
+    let engine = PdfEngine::open(&pdf_path, 16).unwrap();
+    let meta = engine.metadata().unwrap();
+    let sz = &meta.page_sizes[0];
+
+    // Native outline check returns immediately and defers auto heading detection.
+    let (fast_outline, needs_auto) = engine.native_outline_or_defer().unwrap();
+    assert!(needs_auto);
+    assert!(fast_outline.items.is_empty());
+
+    let (otx, orx) = mpsc::channel();
+    engine
+        .detect_auto_outline_async(move |out| {
+            let _ = otx.send(out);
+        })
+        .unwrap();
+    let deferred = orx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("deferred auto-outline should finish");
+    assert_eq!(deferred.source, OutlineSource::AutoDetected);
+    assert!(!deferred.items.is_empty());
+
+    // Async BMP render matches RGBA pixel values (top-down, BGRA order in 64-byte aligned BMP).
+    let (btx, brx) = mpsc::channel();
+    engine.render_page_bmp_async(meta.generation, 0, 1.0, sz.width, sz.height, 1, 0, move |res| {
+        let _ = btx.send(res);
+    });
+    let bmp = brx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("bmp render reply")
+        .unwrap();
+    let rgba = engine
+        .render_page_with_priority(0, 1.0, sz.width, sz.height, 1, 0)
+        .unwrap();
+
+    assert_eq!(bmp.width, rgba.width);
+    assert_eq!(bmp.height, rgba.height);
+    assert_eq!(&bmp.bytes[0..2], b"BM");
+    let offset = u32::from_le_bytes(bmp.bytes[10..14].try_into().unwrap()) as usize;
+    assert_eq!(offset, 64);
+    let bi_height = i32::from_le_bytes(bmp.bytes[22..26].try_into().unwrap());
+    assert_eq!(bi_height, -(bmp.height as i32));
+
+    // Compare pixel channels across the whole bitmap: BMP [B, G, R, A] == RGBA [R, G, B, A].
+    let bmp_pixels = &bmp.bytes[64..];
+    let rgba_pixels = &rgba.packed_rgba[8..];
+    assert_eq!(bmp_pixels.len(), rgba_pixels.len());
+    for (b, r) in bmp_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_pixels.as_chunks::<4>().0.iter())
+    {
+        assert_eq!([b[2], b[1], b[0], b[3]], *r);
+    }
+
+    // Stale generation is rejected without touching workers.
+    let _ = engine.bump_render_generation();
+    let (stx, srx) = mpsc::channel();
+    engine.render_page_bmp_async(meta.generation, 1, 1.0, sz.width, sz.height, 1, 0, move |res| {
+        let _ = stx.send(res);
+    });
+    let stale_res = srx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(stale_res.is_err());
+}

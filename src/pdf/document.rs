@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use lru::LruCache;
 use serde::Serialize;
 
-use crate::bookmarks::compute_file_sha256;
 use crate::error::{MobiError, Result};
 use crate::keybinds::HighlightColor;
 use crate::links::{PageLinksDto, extract_page_links};
@@ -19,8 +18,13 @@ use crate::pdf::annotations::{
     HighlightDto, PageTextLayout, TopDownRect, add_highlight_to_page, extract_page_text_layout,
     list_document_highlights, remove_highlight_from_page,
 };
-use crate::pdf::outline::{DocumentOutline, extract_outline};
-use crate::pdf::renderer::{RenderCacheKey, RenderedPage, render_page_rgba};
+use crate::pdf::outline::{
+    DocumentOutline, OutlineSource, detect_headings_outline, extract_native_outline_only,
+    extract_outline,
+};
+use crate::pdf::renderer::{
+    RenderCacheKey, RenderedBmp, RenderedPage, render_page_bmp, render_page_rgba,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PageSize {
@@ -46,9 +50,24 @@ pub struct ReloadOutcome {
     pub outline: DocumentOutline,
 }
 
+#[derive(Debug, Clone)]
+enum CachedBitmap {
+    Rgba(Arc<RenderedPage>),
+    Bmp(Arc<RenderedBmp>),
+}
+
+impl CachedBitmap {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Rgba(p) => p.packed_rgba.len(),
+            Self::Bmp(b) => b.bytes.len(),
+        }
+    }
+}
+
 /// LRU render cache bounded by both entry count and total byte footprint.
 pub struct BoundedRenderCache {
-    lru: LruCache<RenderCacheKey, Arc<RenderedPage>>,
+    lru: LruCache<(RenderCacheKey, u8), CachedBitmap>,
     total_bytes: usize,
     max_bytes: usize,
     evicted_since_trim: usize,
@@ -66,16 +85,34 @@ impl BoundedRenderCache {
     }
 
     pub fn get(&mut self, key: &RenderCacheKey) -> Option<Arc<RenderedPage>> {
-        self.lru.get(key).cloned()
+        match self.lru.get(&(*key, 0)) {
+            Some(CachedBitmap::Rgba(p)) => Some(Arc::clone(p)),
+            _ => None,
+        }
     }
 
     pub fn put(&mut self, key: RenderCacheKey, value: Arc<RenderedPage>) {
-        let entry_bytes = value.packed_rgba.len();
+        self.put_inner((key, 0), CachedBitmap::Rgba(value));
+    }
+
+    pub fn get_bmp(&mut self, key: &RenderCacheKey) -> Option<Arc<RenderedBmp>> {
+        match self.lru.get(&(*key, 1)) {
+            Some(CachedBitmap::Bmp(b)) => Some(Arc::clone(b)),
+            _ => None,
+        }
+    }
+
+    pub fn put_bmp(&mut self, key: RenderCacheKey, value: Arc<RenderedBmp>) {
+        self.put_inner((key, 1), CachedBitmap::Bmp(value));
+    }
+
+    fn put_inner(&mut self, full_key: (RenderCacheKey, u8), value: CachedBitmap) {
+        let entry_bytes = value.byte_len();
         if entry_bytes > self.max_bytes {
             return;
         }
-        if let Some(prev) = self.lru.pop(&key) {
-            let freed = prev.packed_rgba.len();
+        if let Some(prev) = self.lru.pop(&full_key) {
+            let freed = prev.byte_len();
             self.total_bytes = self.total_bytes.saturating_sub(freed);
             self.evicted_since_trim += freed;
         }
@@ -83,12 +120,12 @@ impl BoundedRenderCache {
             let Some((_, evicted)) = self.lru.pop_lru() else {
                 break;
             };
-            let freed = evicted.packed_rgba.len();
+            let freed = evicted.byte_len();
             self.total_bytes = self.total_bytes.saturating_sub(freed);
             self.evicted_since_trim += freed;
         }
-        if let Some((_, displaced)) = self.lru.push(key, value) {
-            let freed = displaced.packed_rgba.len();
+        if let Some((_, displaced)) = self.lru.push(full_key, value) {
+            let freed = displaced.byte_len();
             self.total_bytes = self.total_bytes.saturating_sub(freed);
             self.evicted_since_trim += freed;
         }
@@ -106,11 +143,11 @@ impl BoundedRenderCache {
     }
 
     pub fn invalidate_page(&mut self, page_index: usize) {
-        let keys: Vec<RenderCacheKey> = self
+        let keys: Vec<(RenderCacheKey, u8)> = self
             .lru
             .iter()
             .filter_map(|(k, _)| {
-                if k.page_index == page_index {
+                if k.0.page_index == page_index {
                     Some(*k)
                 } else {
                     None
@@ -119,7 +156,7 @@ impl BoundedRenderCache {
             .collect();
         for k in keys {
             if let Some(removed) = self.lru.pop(&k) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.packed_rgba.len());
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len());
             }
         }
     }
@@ -129,26 +166,32 @@ impl BoundedRenderCache {
     }
 }
 
-enum PdfCommand {
+/// Zero-copy shared backing buffer passed to `glib::Bytes::from_owned`.
+#[derive(Clone)]
+struct SharedPdfBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedPdfBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+struct PdfSnapshot {
+    doc_generation: u64,
+    snapshot_version: u64,
+    bytes: Arc<Vec<u8>>,
+    dirty_pages: HashSet<usize>,
+}
+
+enum ControlCommand {
     GetMetadata {
         reply: mpsc::Sender<Result<DocumentMetadata>>,
     },
     GetOutline {
         reply: mpsc::Sender<Result<DocumentOutline>>,
     },
-    RenderPage {
-        page_index: usize,
-        scale: f64,
-        request_gen: u64,
-        reply: mpsc::Sender<Result<RenderedPage>>,
-    },
-    GetPageTextLayout {
-        page_index: usize,
-        reply: mpsc::Sender<Result<PageTextLayout>>,
-    },
-    GetPageLinks {
-        page_index: usize,
-        reply: mpsc::Sender<Result<PageLinksDto>>,
+    GetNativeOutlineFast {
+        reply: mpsc::Sender<Result<(DocumentOutline, bool)>>,
     },
     AddHighlight {
         page_index: usize,
@@ -183,20 +226,87 @@ enum PdfCommand {
     },
 }
 
-struct WorkQueueState {
-    control: VecDeque<PdfCommand>,
-    renders: Vec<QueuedRender>,
-    closed: bool,
-    seq: u64,
+enum QueryCommand {
+    GetPageTextLayout {
+        page_index: usize,
+        reply: mpsc::Sender<Result<PageTextLayout>>,
+    },
+    GetPageLinks {
+        page_index: usize,
+        reply: mpsc::Sender<Result<PageLinksDto>>,
+    },
+    DetectAutoOutline {
+        reply: Box<dyn FnOnce(DocumentOutline) + Send>,
+    },
+}
+
+impl QueryCommand {
+    fn dirty_page(&self) -> Option<usize> {
+        match self {
+            Self::GetPageTextLayout { page_index, .. } | Self::GetPageLinks { page_index, .. } => {
+                Some(*page_index)
+            }
+            Self::DetectAutoOutline { .. } => None,
+        }
+    }
+}
+
+enum RenderReply {
+    Rgba(mpsc::Sender<Result<RenderedPage>>),
+    RgbaCb(Box<dyn FnOnce(Result<RenderedPage>) + Send>),
+    Bmp(Box<dyn FnOnce(Result<RenderedBmp>) + Send>),
+}
+
+impl RenderReply {
+    fn format_tag(&self) -> u8 {
+        match self {
+            Self::Rgba(_) | Self::RgbaCb(_) => 0,
+            Self::Bmp(_) => 1,
+        }
+    }
+
+    fn send_stale(self) {
+        match self {
+            Self::Rgba(tx) => {
+                let _ = tx.send(Err(MobiError::Pdf("stale render cancelled".into())));
+            }
+            Self::RgbaCb(cb) => {
+                cb(Err(MobiError::Pdf("stale render cancelled".into())));
+            }
+            Self::Bmp(cb) => {
+                cb(Err(MobiError::Pdf("stale render cancelled".into())));
+            }
+        }
+    }
 }
 
 struct QueuedRender {
     seq: u64,
     priority: u8,
     request_gen: u64,
+    doc_generation: u64,
     page_index: usize,
     scale: f64,
-    reply: mpsc::Sender<Result<RenderedPage>>,
+    reply: RenderReply,
+}
+
+enum PrimaryTask {
+    Control(ControlCommand),
+    Render(QueuedRender),
+    Query(QueryCommand),
+}
+
+enum PoolTask {
+    Render(QueuedRender),
+    Query(QueryCommand),
+}
+
+struct WorkQueueState {
+    control: VecDeque<ControlCommand>,
+    renders: Vec<QueuedRender>,
+    queries: VecDeque<QueryCommand>,
+    closed: bool,
+    seq: u64,
 }
 
 struct WorkQueue {
@@ -210,6 +320,7 @@ impl WorkQueue {
             state: Mutex::new(WorkQueueState {
                 control: VecDeque::new(),
                 renders: Vec::new(),
+                queries: VecDeque::new(),
                 closed: false,
                 seq: 0,
             }),
@@ -217,7 +328,17 @@ impl WorkQueue {
         }
     }
 
-    fn push_control(&self, cmd: PdfCommand) -> Result<()> {
+    fn close(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            for r in guard.renders.drain(..) {
+                r.reply.send_stale();
+            }
+            self.cv.notify_all();
+        }
+    }
+
+    fn push_control(&self, cmd: ControlCommand) -> Result<()> {
         let mut guard = self
             .state
             .lock()
@@ -226,18 +347,33 @@ impl WorkQueue {
             return Err(MobiError::Internal("PDF worker closed".into()));
         }
         guard.control.push_back(cmd);
-        self.cv.notify_one();
+        self.cv.notify_all();
         Ok(())
     }
 
+    fn push_query(&self, cmd: QueryCommand) -> Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| MobiError::Internal("PDF queue lock poisoned".into()))?;
+        if guard.closed {
+            return Err(MobiError::Internal("PDF worker closed".into()));
+        }
+        guard.queries.push_back(cmd);
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_render(
         &self,
         page_index: usize,
         scale: f64,
         request_gen: u64,
+        doc_generation: u64,
         priority: u8,
         latest_gen: u64,
-        reply: mpsc::Sender<Result<RenderedPage>>,
+        reply: RenderReply,
     ) -> Result<()> {
         let mut guard = self
             .state
@@ -247,22 +383,26 @@ impl WorkQueue {
             return Err(MobiError::Internal("PDF worker closed".into()));
         }
         if request_gen != 0 && request_gen < latest_gen {
-            let _ = reply.send(Err(MobiError::Pdf("stale render cancelled".into())));
+            reply.send_stale();
             return Ok(());
         }
 
-        // Prune obsolete queued renders for older zoom generations or duplicate page requests.
+        // Prune obsolete queued renders for older zoom generations or duplicate page+format requests.
         Self::prune_stale_locked(&mut guard.renders, latest_gen);
-        guard.renders.retain(|item| {
-            if item.page_index == page_index && item.request_gen <= request_gen {
-                let _ = item
-                    .reply
-                    .send(Err(MobiError::Pdf("stale render cancelled".into())));
-                false
+        let fmt_tag = reply.format_tag();
+        let mut i = 0;
+        while i < guard.renders.len() {
+            let item = &guard.renders[i];
+            if item.page_index == page_index
+                && item.reply.format_tag() == fmt_tag
+                && item.request_gen <= request_gen
+            {
+                let displaced = guard.renders.swap_remove(i);
+                displaced.reply.send_stale();
             } else {
-                true
+                i += 1;
             }
-        });
+        }
 
         let seq = guard.seq;
         guard.seq += 1;
@@ -270,11 +410,12 @@ impl WorkQueue {
             seq,
             priority,
             request_gen,
+            doc_generation,
             page_index,
             scale,
             reply,
         });
-        self.cv.notify_one();
+        self.cv.notify_all();
         Ok(())
     }
 
@@ -289,46 +430,99 @@ impl WorkQueue {
         while i < renders.len() {
             if renders[i].request_gen != 0 && renders[i].request_gen < latest_gen {
                 let stale = renders.swap_remove(i);
-                let _ = stale
-                    .reply
-                    .send(Err(MobiError::Pdf("stale render cancelled".into())));
+                stale.reply.send_stale();
             } else {
                 i += 1;
             }
         }
     }
 
-    fn pop_next(&self, render_generation: &AtomicU64) -> Option<PdfCommand> {
+    fn pick_best_render(
+        renders: &mut Vec<QueuedRender>,
+        dirty_pages: Option<&HashSet<usize>>,
+        required_doc_gen: Option<u64>,
+    ) -> Option<QueuedRender> {
+        let best_idx = renders
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                if let Some(dirty) = dirty_pages
+                    && dirty.contains(&item.page_index)
+                {
+                    return false;
+                }
+                if let Some(doc_gen) = required_doc_gen
+                    && item.doc_generation != doc_gen
+                {
+                    return false;
+                }
+                true
+            })
+            .min_by(|(_, a), (_, b)| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| b.request_gen.cmp(&a.request_gen))
+                    .then_with(|| a.seq.cmp(&b.seq))
+            })
+            .map(|(idx, _)| idx)?;
+        Some(renders.swap_remove(best_idx))
+    }
+
+    fn pop_next_primary(&self, render_generation: &AtomicU64) -> Option<PrimaryTask> {
         let mut guard = self.state.lock().ok()?;
         loop {
             if let Some(cmd) = guard.control.pop_front() {
-                return Some(cmd);
+                return Some(PrimaryTask::Control(cmd));
             }
 
             let latest_gen = render_generation.load(Ordering::SeqCst);
             Self::prune_stale_locked(&mut guard.renders, latest_gen);
 
-            if !guard.renders.is_empty() {
-                // Pick lowest priority number, then highest request_gen, then earliest seq.
-                let best_idx = guard
-                    .renders
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| {
-                        a.priority
-                            .cmp(&b.priority)
-                            .then_with(|| b.request_gen.cmp(&a.request_gen))
-                            .then_with(|| a.seq.cmp(&b.seq))
-                    })
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0);
-                let item = guard.renders.swap_remove(best_idx);
-                return Some(PdfCommand::RenderPage {
-                    page_index: item.page_index,
-                    scale: item.scale,
-                    request_gen: item.request_gen,
-                    reply: item.reply,
-                });
+            if let Some(render) = Self::pick_best_render(&mut guard.renders, None, None) {
+                return Some(PrimaryTask::Render(render));
+            }
+
+            if let Some(query) = guard.queries.pop_front() {
+                return Some(PrimaryTask::Query(query));
+            }
+
+            if guard.closed {
+                return None;
+            }
+            guard = self.cv.wait(guard).ok()?;
+        }
+    }
+
+    fn pop_next_pool(
+        &self,
+        render_generation: &AtomicU64,
+        snapshot: &Mutex<PdfSnapshot>,
+    ) -> Option<PoolTask> {
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            let latest_gen = render_generation.load(Ordering::SeqCst);
+            Self::prune_stale_locked(&mut guard.renders, latest_gen);
+
+            let (doc_gen, dirty_pages) = snapshot
+                .lock()
+                .map(|s| (s.doc_generation, s.dirty_pages.clone()))
+                .unwrap_or_default();
+
+            if let Some(render) =
+                Self::pick_best_render(&mut guard.renders, Some(&dirty_pages), Some(doc_gen))
+            {
+                return Some(PoolTask::Render(render));
+            }
+
+            // Only pop read-only queries after queued bitmaps so text/links never stall rendering.
+            if guard.renders.is_empty()
+                && let Some(pos) = guard.queries.iter().position(|q| match q.dirty_page() {
+                    Some(p) => !dirty_pages.contains(&p),
+                    None => dirty_pages.is_empty(),
+                })
+                && let Some(query) = guard.queries.remove(pos)
+            {
+                return Some(PoolTask::Query(query));
             }
 
             if guard.closed {
@@ -339,16 +533,29 @@ impl WorkQueue {
     }
 }
 
-/// Thread-safe handle communicating with a dedicated Poppler/Cairo worker thread.
+struct EngineShutdownGuard {
+    queue: Arc<WorkQueue>,
+}
+
+impl Drop for EngineShutdownGuard {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
+/// Thread-safe handle coordinating a primary mutable Poppler worker plus a pool
+/// of parallel read-only Poppler render/query workers sharing zero-copy PDF bytes.
 #[derive(Clone)]
 pub struct PdfEngine {
     queue: Arc<WorkQueue>,
     cache: Arc<Mutex<BoundedRenderCache>>,
+    text_cache: Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
     doc_generation: Arc<AtomicU64>,
     render_generation: Arc<AtomicU64>,
     self_write_guard: Arc<Mutex<Option<Instant>>>,
     unsaved_flag: Arc<AtomicBool>,
+    _shutdown: Arc<EngineShutdownGuard>,
 }
 
 impl PdfEngine {
@@ -366,6 +573,8 @@ impl PdfEngine {
             cache_capacity,
             cache_max_bytes,
         )));
+        let text_cap = NonZeroUsize::new(24).expect("non-zero text cache capacity");
+        let text_cache = Arc::new(Mutex::new(LruCache::new(text_cap)));
         let links_cache = Arc::new(Mutex::new(HashMap::new()));
         let doc_generation = Arc::new(AtomicU64::new(1));
         let render_generation = Arc::new(AtomicU64::new(1));
@@ -373,70 +582,145 @@ impl PdfEngine {
         let unsaved_flag = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(WorkQueue::new());
 
+        let (shared_bytes, content_hash) = read_and_validate_pdf_bytes(&canonical)?;
+        let snapshot = Arc::new(Mutex::new(PdfSnapshot {
+            doc_generation: 1,
+            snapshot_version: 1,
+            bytes: Arc::clone(&shared_bytes),
+            dirty_pages: HashSet::new(),
+        }));
+
+        // Primary mutable worker opens and owns the mutable Poppler document on its thread.
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
-        let worker_queue = Arc::clone(&queue);
-        let worker_cache = Arc::clone(&cache);
-        let worker_links_cache = Arc::clone(&links_cache);
-        let worker_doc_gen = Arc::clone(&doc_generation);
-        let worker_render_gen = Arc::clone(&render_generation);
-        let worker_self_write = Arc::clone(&self_write_guard);
-        let worker_unsaved = Arc::clone(&unsaved_flag);
+        let primary_queue = Arc::clone(&queue);
+        let primary_bytes = Arc::clone(&shared_bytes);
+        let primary_canonical = canonical.clone();
+        let primary_cache = Arc::clone(&cache);
+        let primary_text_cache = Arc::clone(&text_cache);
+        let primary_links_cache = Arc::clone(&links_cache);
+        let primary_snapshot = Arc::clone(&snapshot);
+        let primary_doc_gen = Arc::clone(&doc_generation);
+        let primary_render_gen = Arc::clone(&render_generation);
+        let primary_self_write = Arc::clone(&self_write_guard);
+        let primary_unsaved = Arc::clone(&unsaved_flag);
 
         thread::Builder::new()
-            .name("mobi-pdf-worker".into())
+            .name("mobi-pdf-primary".into())
             .spawn(move || {
-                let (doc, content_hash) = match open_poppler_document(&canonical) {
-                    Ok(loaded) => {
+                let doc = match open_doc_from_shared(&primary_canonical, primary_bytes) {
+                    Ok(doc) => {
                         let _ = init_tx.send(Ok(()));
-                        loaded
+                        doc
                     }
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
                         return;
                     }
                 };
-                run_worker(
-                    worker_queue,
-                    canonical,
+                run_primary_worker(
+                    primary_queue,
+                    primary_canonical,
                     doc,
                     content_hash,
-                    worker_cache,
-                    worker_links_cache,
-                    worker_doc_gen,
-                    worker_render_gen,
-                    worker_self_write,
-                    worker_unsaved,
+                    primary_cache,
+                    primary_text_cache,
+                    primary_links_cache,
+                    primary_snapshot,
+                    primary_doc_gen,
+                    primary_render_gen,
+                    primary_self_write,
+                    primary_unsaved,
                 );
             })
-            .map_err(|e| MobiError::Internal(format!("failed to spawn PDF worker: {e}")))?;
+            .map_err(|e| MobiError::Internal(format!("failed to spawn primary PDF worker: {e}")))?;
 
         init_rx
             .recv()
             .map_err(|_| MobiError::Internal("PDF worker exited during init".into()))??;
 
+        // Parallel read-only render/query worker pool (total 2..=4 workers).
+        let total_workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4);
+        let extra_workers = total_workers.saturating_sub(1);
+        for idx in 0..extra_workers {
+            let p_queue = Arc::clone(&queue);
+            let p_cache = Arc::clone(&cache);
+            let p_snapshot = Arc::clone(&snapshot);
+            let p_doc_gen = Arc::clone(&doc_generation);
+            let p_render_gen = Arc::clone(&render_generation);
+            thread::Builder::new()
+                .name(format!("mobi-pdf-pool-{idx}"))
+                .spawn(move || {
+                    run_pool_worker(
+                        p_queue,
+                        p_cache,
+                        p_snapshot,
+                        p_doc_gen,
+                        p_render_gen,
+                    );
+                })
+                .map_err(|e| {
+                    MobiError::Internal(format!("failed to spawn pool PDF worker: {e}"))
+                })?;
+        }
+
+        let shutdown = Arc::new(EngineShutdownGuard {
+            queue: Arc::clone(&queue),
+        });
+
         Ok(Self {
             queue,
             cache,
+            text_cache,
             links_cache,
             doc_generation,
             render_generation,
             self_write_guard,
             unsaved_flag,
+            _shutdown: shutdown,
         })
     }
 
     pub fn metadata(&self) -> Result<DocumentMetadata> {
         let (reply, rx) = mpsc::channel();
-        self.queue.push_control(PdfCommand::GetMetadata { reply })?;
+        self.queue
+            .push_control(ControlCommand::GetMetadata { reply })?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
     }
 
     pub fn outline(&self) -> Result<DocumentOutline> {
         let (reply, rx) = mpsc::channel();
-        self.queue.push_control(PdfCommand::GetOutline { reply })?;
+        self.queue
+            .push_control(ControlCommand::GetOutline { reply })?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
+    }
+
+    /// Fast outline check for startup: returns native PDF outline immediately if present;
+    /// otherwise returns `(empty AutoDetected, true)` so caller can compute headings asynchronously.
+    pub fn native_outline_or_defer(&self) -> Result<(DocumentOutline, bool)> {
+        let (reply, rx) = mpsc::channel();
+        self.queue
+            .push_control(ControlCommand::GetNativeOutlineFast { reply })?;
+        rx.recv()
+            .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
+    }
+
+    /// Queue background automatic heading detection at low priority (after visible page renders).
+    pub fn detect_auto_outline_async<F>(&self, on_done: F) -> Result<()>
+    where
+        F: FnOnce(DocumentOutline) + Send + 'static,
+    {
+        self.queue.push_query(QueryCommand::DetectAutoOutline {
+            reply: Box::new(on_done),
+        })
+    }
+
+    pub fn doc_generation(&self) -> u64 {
+        self.doc_generation.load(Ordering::SeqCst)
     }
 
     /// Bump render generation when zoom changes so queued stale renders skip work.
@@ -474,7 +758,7 @@ impl PdfEngine {
         self.render_page_with_priority(page_index, scale, pt_w, pt_h, request_gen, 0)
     }
 
-    /// Fast cache check before touching worker queue, then prioritized background render.
+    /// Fast cache check before touching worker pool, then prioritized parallel background render.
     pub fn render_page_with_priority(
         &self,
         page_index: usize,
@@ -490,14 +774,7 @@ impl PdfEngine {
         }
 
         let doc_gen = self.doc_generation.load(Ordering::SeqCst);
-        let width_px = ((pt_w * scale).round() as i32).clamp(1, 8192) as u32;
-        let height_px = ((pt_h * scale).round() as i32).clamp(1, 8192) as u32;
-        let key = RenderCacheKey {
-            doc_generation: doc_gen,
-            page_index,
-            width_px,
-            height_px,
-        };
+        let key = make_cache_key(doc_gen, page_index, pt_w, pt_h, scale);
 
         if let Ok(mut guard) = self.cache.lock()
             && let Some(cached) = guard.get(&key)
@@ -506,18 +783,138 @@ impl PdfEngine {
         }
 
         let (reply, rx) = mpsc::channel();
-        self.queue
-            .push_render(page_index, scale, request_gen, priority, latest, reply)?;
+        self.queue.push_render(
+            page_index,
+            scale,
+            request_gen,
+            doc_gen,
+            priority,
+            latest,
+            RenderReply::Rgba(reply),
+        )?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
     }
 
+    /// Non-blocking BMP render for `mobipage://` protocol: checks cache synchronously,
+    /// otherwise dispatches across the parallel Poppler worker pool and invokes `on_done`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_bmp_async<F>(
+        &self,
+        expected_doc_gen: u64,
+        page_index: usize,
+        scale: f64,
+        pt_w: f64,
+        pt_h: f64,
+        request_gen: u64,
+        priority: u8,
+        on_done: F,
+    ) where
+        F: FnOnce(Result<RenderedBmp>) + Send + 'static,
+    {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        if expected_doc_gen != 0 && expected_doc_gen != doc_gen {
+            on_done(Err(MobiError::Pdf("stale document generation".into())));
+            return;
+        }
+
+        let latest = self.sync_render_generation(request_gen);
+        if request_gen != 0 && request_gen < latest {
+            on_done(Err(MobiError::Pdf("stale render cancelled".into())));
+            return;
+        }
+
+        let key = make_cache_key(doc_gen, page_index, pt_w, pt_h, scale);
+        if let Ok(mut guard) = self.cache.lock()
+            && let Some(cached) = guard.get_bmp(&key)
+        {
+            on_done(Ok((*cached).clone()));
+            return;
+        }
+
+        if let Err(err) = self.queue.push_render(
+            page_index,
+            scale,
+            request_gen,
+            doc_gen,
+            priority,
+            latest,
+            RenderReply::Bmp(Box::new(on_done)),
+        ) {
+            log::warn!("failed to enqueue async BMP render: {err}");
+        }
+    }
+
+    /// Non-blocking packed-RGBA render for direct `fetch("mobipage://...")`: checks cache
+    /// synchronously, otherwise dispatches across the parallel Poppler worker pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_rgba_async<F>(
+        &self,
+        expected_doc_gen: u64,
+        page_index: usize,
+        scale: f64,
+        pt_w: f64,
+        pt_h: f64,
+        request_gen: u64,
+        priority: u8,
+        on_done: F,
+    ) where
+        F: FnOnce(Result<RenderedPage>) + Send + 'static,
+    {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        if expected_doc_gen != 0 && expected_doc_gen != doc_gen {
+            on_done(Err(MobiError::Pdf("stale document generation".into())));
+            return;
+        }
+
+        let latest = self.sync_render_generation(request_gen);
+        if request_gen != 0 && request_gen < latest {
+            on_done(Err(MobiError::Pdf("stale render cancelled".into())));
+            return;
+        }
+
+        let key = make_cache_key(doc_gen, page_index, pt_w, pt_h, scale);
+        if let Ok(mut guard) = self.cache.lock()
+            && let Some(cached) = guard.get(&key)
+        {
+            on_done(Ok((*cached).clone()));
+            return;
+        }
+
+        if let Err(err) = self.queue.push_render(
+            page_index,
+            scale,
+            request_gen,
+            doc_gen,
+            priority,
+            latest,
+            RenderReply::RgbaCb(Box::new(on_done)),
+        ) {
+            log::warn!("failed to enqueue async RGBA render: {err}");
+        }
+    }
+
     pub fn page_text_layout(&self, page_index: usize) -> Result<PageTextLayout> {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        if let Ok(mut guard) = self.text_cache.lock()
+            && let Some(cached) = guard.get(&(doc_gen, page_index))
+        {
+            return Ok(cached.clone());
+        }
+
         let (reply, rx) = mpsc::channel();
         self.queue
-            .push_control(PdfCommand::GetPageTextLayout { page_index, reply })?;
-        rx.recv()
-            .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
+            .push_query(QueryCommand::GetPageTextLayout { page_index, reply })?;
+        let layout = rx
+            .recv()
+            .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))??;
+
+        if self.doc_generation.load(Ordering::SeqCst) == doc_gen
+            && let Ok(mut guard) = self.text_cache.lock()
+        {
+            guard.put((doc_gen, page_index), layout.clone());
+        }
+        Ok(layout)
     }
 
     pub fn page_links(&self, page_index: usize) -> Result<PageLinksDto> {
@@ -530,13 +927,12 @@ impl PdfEngine {
 
         let (reply, rx) = mpsc::channel();
         self.queue
-            .push_control(PdfCommand::GetPageLinks { page_index, reply })?;
+            .push_query(QueryCommand::GetPageLinks { page_index, reply })?;
         let dto = rx
             .recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))??;
 
-        let current_gen = self.doc_generation.load(Ordering::SeqCst);
-        if current_gen == doc_gen
+        if self.doc_generation.load(Ordering::SeqCst) == doc_gen
             && let Ok(mut guard) = self.links_cache.lock()
         {
             guard.insert((doc_gen, page_index), dto.clone());
@@ -552,7 +948,7 @@ impl PdfEngine {
         color: HighlightColor,
     ) -> Result<bool> {
         let (reply, rx) = mpsc::channel();
-        self.queue.push_control(PdfCommand::AddHighlight {
+        self.queue.push_control(ControlCommand::AddHighlight {
             page_index,
             rects,
             selected_text,
@@ -566,14 +962,14 @@ impl PdfEngine {
     pub fn list_highlights(&self) -> Result<Vec<HighlightDto>> {
         let (reply, rx) = mpsc::channel();
         self.queue
-            .push_control(PdfCommand::ListHighlights { reply })?;
+            .push_control(ControlCommand::ListHighlights { reply })?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
     }
 
     pub fn remove_highlight(&self, page_index: usize, highlight_index: usize) -> Result<bool> {
         let (reply, rx) = mpsc::channel();
-        self.queue.push_control(PdfCommand::RemoveHighlight {
+        self.queue.push_control(ControlCommand::RemoveHighlight {
             page_index,
             highlight_index,
             reply,
@@ -585,7 +981,7 @@ impl PdfEngine {
     pub fn save_document(&self) -> Result<DocumentMetadata> {
         let (reply, rx) = mpsc::channel();
         self.queue
-            .push_control(PdfCommand::SaveDocument { reply })?;
+            .push_control(ControlCommand::SaveDocument { reply })?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
     }
@@ -593,7 +989,7 @@ impl PdfEngine {
     pub fn discard_unsaved(&self) -> Result<ReloadOutcome> {
         let (reply, rx) = mpsc::channel();
         self.queue
-            .push_control(PdfCommand::DiscardUnsaved { reply })?;
+            .push_control(ControlCommand::DiscardUnsaved { reply })?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
     }
@@ -601,7 +997,7 @@ impl PdfEngine {
     pub fn reload_from_disk(&self) -> Result<ReloadOutcome> {
         let (reply, rx) = mpsc::channel();
         self.queue
-            .push_control(PdfCommand::ReloadFromDisk { reply })?;
+            .push_control(ControlCommand::ReloadFromDisk { reply })?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
     }
@@ -609,7 +1005,7 @@ impl PdfEngine {
     pub fn switch_document(&self, new_path: PathBuf) -> Result<ReloadOutcome> {
         let (reply, rx) = mpsc::channel();
         self.queue
-            .push_control(PdfCommand::SwitchDocument { new_path, reply })?;
+            .push_control(ControlCommand::SwitchDocument { new_path, reply })?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
     }
@@ -622,7 +1018,7 @@ impl PdfEngine {
         let (reply, rx) = mpsc::channel();
         if self
             .queue
-            .push_control(PdfCommand::HasUnsavedChanges { reply })
+            .push_control(ControlCommand::HasUnsavedChanges { reply })
             .is_err()
         {
             return self.has_unsaved_changes();
@@ -645,14 +1041,33 @@ impl PdfEngine {
     }
 }
 
+fn make_cache_key(
+    doc_generation: u64,
+    page_index: usize,
+    pt_w: f64,
+    pt_h: f64,
+    scale: f64,
+) -> RenderCacheKey {
+    let width_px = ((pt_w * scale).round() as i32).clamp(1, 8192) as u32;
+    let height_px = ((pt_h * scale).round() as i32).clamp(1, 8192) as u32;
+    RenderCacheKey {
+        doc_generation,
+        page_index,
+        width_px,
+        height_px,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_worker(
+fn run_primary_worker(
     queue: Arc<WorkQueue>,
     mut path: PathBuf,
     mut doc: poppler::Document,
     mut content_hash: String,
     cache: Arc<Mutex<BoundedRenderCache>>,
+    text_cache: Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
+    snapshot: Arc<Mutex<PdfSnapshot>>,
     doc_generation: Arc<AtomicU64>,
     render_generation: Arc<AtomicU64>,
     self_write_guard: Arc<Mutex<Option<Instant>>>,
@@ -660,159 +1075,346 @@ fn run_worker(
 ) {
     let mut has_unsaved = false;
 
-    while let Some(cmd) = queue.pop_next(&render_generation) {
-        match cmd {
-            PdfCommand::GetMetadata { reply } => {
-                let doc_gen = doc_generation.load(Ordering::SeqCst);
-                let _ = reply.send(Ok(build_metadata(
-                    &path,
-                    &doc,
-                    &content_hash,
-                    doc_gen,
-                    has_unsaved,
-                )));
-            }
-            PdfCommand::GetOutline { reply } => {
-                let outline = extract_outline(&doc);
-                trim_os_heap();
-                let _ = reply.send(Ok(outline));
-            }
-            PdfCommand::RenderPage {
-                page_index,
-                scale,
-                request_gen,
-                reply,
-            } => {
-                if request_gen != 0 && request_gen < render_generation.load(Ordering::SeqCst) {
-                    let _ = reply.send(Err(MobiError::Pdf("stale render cancelled".into())));
-                    continue;
+    while let Some(task) = queue.pop_next_primary(&render_generation) {
+        match task {
+            PrimaryTask::Control(cmd) => match cmd {
+                ControlCommand::GetMetadata { reply } => {
+                    let doc_gen = doc_generation.load(Ordering::SeqCst);
+                    let _ = reply.send(Ok(build_metadata(
+                        &path,
+                        &doc,
+                        &content_hash,
+                        doc_gen,
+                        has_unsaved,
+                    )));
                 }
-                let res = render_and_cache(
-                    &doc,
+                ControlCommand::GetOutline { reply } => {
+                    let outline = extract_outline(&doc);
+                    trim_os_heap();
+                    let _ = reply.send(Ok(outline));
+                }
+                ControlCommand::GetNativeOutlineFast { reply } => {
+                    let res = match extract_native_outline_only(&doc) {
+                        Some(native) => (native, false),
+                        None => (
+                            DocumentOutline {
+                                source: OutlineSource::AutoDetected,
+                                items: Vec::new(),
+                            },
+                            doc.n_pages() > 0,
+                        ),
+                    };
+                    let _ = reply.send(Ok(res));
+                }
+                ControlCommand::AddHighlight {
                     page_index,
-                    scale,
+                    rects,
+                    selected_text,
+                    color,
+                    reply,
+                } => {
+                    let res = match doc.page(page_index as i32) {
+                        Some(page) => {
+                            add_highlight_to_page(&doc, &page, &rects, &selected_text, color).map(
+                                |()| {
+                                    has_unsaved = true;
+                                    unsaved_flag.store(true, Ordering::SeqCst);
+                                    if let Ok(mut guard) = cache.lock() {
+                                        guard.invalidate_page(page_index);
+                                    }
+                                    if let Ok(mut guard) = snapshot.lock() {
+                                        guard.dirty_pages.insert(page_index);
+                                    }
+                                    true
+                                },
+                            )
+                        }
+                        None => Err(MobiError::PageOutOfRange(page_index)),
+                    };
+                    let _ = reply.send(res);
+                }
+                ControlCommand::ListHighlights { reply } => {
+                    let _ = reply.send(Ok(list_document_highlights(&doc)));
+                }
+                ControlCommand::RemoveHighlight {
+                    page_index,
+                    highlight_index,
+                    reply,
+                } => {
+                    let res = match doc.page(page_index as i32) {
+                        Some(page) => remove_highlight_from_page(&page, highlight_index).inspect(
+                            |&removed| {
+                                if removed {
+                                    has_unsaved = true;
+                                    unsaved_flag.store(true, Ordering::SeqCst);
+                                    if let Ok(mut guard) = cache.lock() {
+                                        guard.invalidate_page(page_index);
+                                    }
+                                    if let Ok(mut guard) = snapshot.lock() {
+                                        guard.dirty_pages.insert(page_index);
+                                    }
+                                }
+                            },
+                        ),
+                        None => Err(MobiError::PageOutOfRange(page_index)),
+                    };
+                    let _ = reply.send(res);
+                }
+                ControlCommand::SaveDocument { reply } => {
+                    let res = save_poppler_document(&doc, &path, &self_write_guard).map(
+                        |(hash, new_bytes)| {
+                            content_hash = hash;
+                            has_unsaved = false;
+                            unsaved_flag.store(false, Ordering::SeqCst);
+                            if let Ok(mut guard) = snapshot.lock() {
+                                guard.bytes = new_bytes;
+                                guard.snapshot_version += 1;
+                                guard.dirty_pages.clear();
+                            }
+                            let doc_gen = doc_generation.load(Ordering::SeqCst);
+                            build_metadata(&path, &doc, &content_hash, doc_gen, false)
+                        },
+                    );
+                    let _ = reply.send(res);
+                }
+                ControlCommand::DiscardUnsaved { reply } => {
+                    let res = reload_doc_inner(
+                        &path,
+                        &mut doc,
+                        &mut content_hash,
+                        &cache,
+                        &text_cache,
+                        &links_cache,
+                        &snapshot,
+                        &doc_generation,
+                        &mut has_unsaved,
+                        &unsaved_flag,
+                    );
+                    let _ = reply.send(res);
+                }
+                ControlCommand::ReloadFromDisk { reply } => {
+                    let res = reload_doc_inner(
+                        &path,
+                        &mut doc,
+                        &mut content_hash,
+                        &cache,
+                        &text_cache,
+                        &links_cache,
+                        &snapshot,
+                        &doc_generation,
+                        &mut has_unsaved,
+                        &unsaved_flag,
+                    );
+                    let _ = reply.send(res);
+                }
+                ControlCommand::SwitchDocument { new_path, reply } => {
+                    let res = switch_doc_inner(
+                        &mut path,
+                        new_path,
+                        &mut doc,
+                        &mut content_hash,
+                        &cache,
+                        &text_cache,
+                        &links_cache,
+                        &snapshot,
+                        &doc_generation,
+                        &mut has_unsaved,
+                        &unsaved_flag,
+                    );
+                    let _ = reply.send(res);
+                }
+                ControlCommand::HasUnsavedChanges { reply } => {
+                    let _ = reply.send(has_unsaved);
+                }
+            },
+            PrimaryTask::Render(render) => {
+                execute_render_task(
+                    &doc,
+                    render,
                     doc_generation.load(Ordering::SeqCst),
-                    request_gen,
                     &render_generation,
                     &cache,
                 );
-                let _ = reply.send(res);
             }
-            PdfCommand::GetPageTextLayout { page_index, reply } => {
-                let res = match doc.page(page_index as i32) {
-                    Some(page) => Ok(extract_page_text_layout(&page, page_index)),
-                    None => Err(MobiError::PageOutOfRange(page_index)),
-                };
-                let _ = reply.send(res);
+            PrimaryTask::Query(query) => {
+                execute_query_task(&doc, query);
             }
-            PdfCommand::GetPageLinks { page_index, reply } => {
-                let res = match doc.page(page_index as i32) {
-                    Some(page) => Ok(extract_page_links(&doc, &page, page_index)),
-                    None => Err(MobiError::PageOutOfRange(page_index)),
-                };
-                let _ = reply.send(res);
-            }
-            PdfCommand::AddHighlight {
-                page_index,
-                rects,
-                selected_text,
-                color,
-                reply,
-            } => {
-                let res = match doc.page(page_index as i32) {
-                    Some(page) => {
-                        add_highlight_to_page(&doc, &page, &rects, &selected_text, color).map(
-                            |()| {
-                                has_unsaved = true;
-                                unsaved_flag.store(true, Ordering::SeqCst);
-                                if let Ok(mut guard) = cache.lock() {
-                                    guard.invalidate_page(page_index);
-                                }
-                                true
-                            },
-                        )
+        }
+    }
+}
+
+fn run_pool_worker(
+    queue: Arc<WorkQueue>,
+    cache: Arc<Mutex<BoundedRenderCache>>,
+    snapshot: Arc<Mutex<PdfSnapshot>>,
+    doc_generation: Arc<AtomicU64>,
+    render_generation: Arc<AtomicU64>,
+) {
+    let mut local_doc: Option<(u64, poppler::Document)> = None;
+
+    while let Some(task) = queue.pop_next_pool(&render_generation, &snapshot) {
+        let current_doc_gen = doc_generation.load(Ordering::SeqCst);
+        let snap_info = snapshot
+            .lock()
+            .ok()
+            .map(|s| (s.snapshot_version, Arc::clone(&s.bytes)));
+        let Some((snap_ver, bytes)) = snap_info else {
+            continue;
+        };
+
+        let needs_reopen = match &local_doc {
+            Some((v, _)) => *v != snap_ver,
+            None => true,
+        };
+        if needs_reopen {
+            let gbytes = glib::Bytes::from_owned(SharedPdfBytes(bytes));
+            match poppler::Document::from_bytes(&gbytes, None) {
+                Ok(d) => local_doc = Some((snap_ver, d)),
+                Err(e) => {
+                    log::error!("pool worker failed to open Poppler doc: {e}");
+                    if let PoolTask::Render(r) = task {
+                        r.reply.send_stale();
                     }
-                    None => Err(MobiError::PageOutOfRange(page_index)),
-                };
-                let _ = reply.send(res);
+                    continue;
+                }
             }
-            PdfCommand::ListHighlights { reply } => {
-                let _ = reply.send(Ok(list_document_highlights(&doc)));
+        }
+
+        let Some((_, doc)) = &local_doc else {
+            continue;
+        };
+
+        match task {
+            PoolTask::Render(render) => {
+                execute_render_task(doc, render, current_doc_gen, &render_generation, &cache);
             }
-            PdfCommand::RemoveHighlight {
-                page_index,
-                highlight_index,
-                reply,
-            } => {
-                let res = match doc.page(page_index as i32) {
-                    Some(page) => {
-                        remove_highlight_from_page(&page, highlight_index).inspect(|&removed| {
-                            if removed {
-                                has_unsaved = true;
-                                unsaved_flag.store(true, Ordering::SeqCst);
-                                if let Ok(mut guard) = cache.lock() {
-                                    guard.invalidate_page(page_index);
-                                }
-                            }
-                        })
-                    }
-                    None => Err(MobiError::PageOutOfRange(page_index)),
-                };
-                let _ = reply.send(res);
+            PoolTask::Query(query) => {
+                execute_query_task(doc, query);
             }
-            PdfCommand::SaveDocument { reply } => {
-                let res = save_poppler_document(&doc, &path, &self_write_guard).map(|hash| {
-                    content_hash = hash;
-                    has_unsaved = false;
-                    unsaved_flag.store(false, Ordering::SeqCst);
-                    let doc_gen = doc_generation.load(Ordering::SeqCst);
-                    build_metadata(&path, &doc, &content_hash, doc_gen, false)
-                });
-                let _ = reply.send(res);
+        }
+    }
+}
+
+fn execute_query_task(doc: &poppler::Document, query: QueryCommand) {
+    match query {
+        QueryCommand::GetPageTextLayout { page_index, reply } => {
+            let res = match doc.page(page_index as i32) {
+                Some(page) => Ok(extract_page_text_layout(&page, page_index)),
+                None => Err(MobiError::PageOutOfRange(page_index)),
+            };
+            let _ = reply.send(res);
+        }
+        QueryCommand::GetPageLinks { page_index, reply } => {
+            let res = match doc.page(page_index as i32) {
+                Some(page) => Ok(extract_page_links(doc, &page, page_index)),
+                None => Err(MobiError::PageOutOfRange(page_index)),
+            };
+            let _ = reply.send(res);
+        }
+        QueryCommand::DetectAutoOutline { reply } => {
+            let outline = detect_headings_outline(doc);
+            trim_os_heap();
+            reply(outline);
+        }
+    }
+}
+
+fn execute_render_task(
+    doc: &poppler::Document,
+    render: QueuedRender,
+    current_doc_gen: u64,
+    render_generation: &AtomicU64,
+    cache: &Arc<Mutex<BoundedRenderCache>>,
+) {
+    if render.doc_generation != 0 && render.doc_generation != current_doc_gen {
+        render.reply.send_stale();
+        return;
+    }
+    if render.request_gen != 0 && render.request_gen < render_generation.load(Ordering::SeqCst) {
+        render.reply.send_stale();
+        return;
+    }
+
+    let Some(page) = doc.page(render.page_index as i32) else {
+        match render.reply {
+            RenderReply::Rgba(tx) => {
+                let _ = tx.send(Err(MobiError::PageOutOfRange(render.page_index)));
             }
-            PdfCommand::DiscardUnsaved { reply } => {
-                let res = reload_doc_inner(
-                    &path,
-                    &mut doc,
-                    &mut content_hash,
-                    &cache,
-                    &links_cache,
-                    &doc_generation,
-                    &mut has_unsaved,
-                    &unsaved_flag,
-                );
-                let _ = reply.send(res);
+            RenderReply::RgbaCb(cb) => cb(Err(MobiError::PageOutOfRange(render.page_index))),
+            RenderReply::Bmp(cb) => cb(Err(MobiError::PageOutOfRange(render.page_index))),
+        }
+        return;
+    };
+
+    let (pt_w, pt_h) = page.size();
+    let key = make_cache_key(
+        current_doc_gen,
+        render.page_index,
+        pt_w,
+        pt_h,
+        render.scale,
+    );
+
+    match render.reply {
+        RenderReply::Rgba(tx) => {
+            if let Ok(mut guard) = cache.lock()
+                && let Some(hit) = guard.get(&key)
+            {
+                let _ = tx.send(Ok((*hit).clone()));
+                return;
             }
-            PdfCommand::ReloadFromDisk { reply } => {
-                let res = reload_doc_inner(
-                    &path,
-                    &mut doc,
-                    &mut content_hash,
-                    &cache,
-                    &links_cache,
-                    &doc_generation,
-                    &mut has_unsaved,
-                    &unsaved_flag,
-                );
-                let _ = reply.send(res);
+            let res = render_page_rgba(&page, render.scale).and_then(|rendered| {
+                if render.request_gen != 0
+                    && render.request_gen < render_generation.load(Ordering::SeqCst)
+                {
+                    return Err(MobiError::Pdf("stale render cancelled".into()));
+                }
+                if let Ok(mut guard) = cache.lock() {
+                    guard.put(key, Arc::new(rendered.clone()));
+                }
+                Ok(rendered)
+            });
+            let _ = tx.send(res);
+        }
+        RenderReply::RgbaCb(cb) => {
+            if let Ok(mut guard) = cache.lock()
+                && let Some(hit) = guard.get(&key)
+            {
+                cb(Ok((*hit).clone()));
+                return;
             }
-            PdfCommand::SwitchDocument { new_path, reply } => {
-                let res = switch_doc_inner(
-                    &mut path,
-                    new_path,
-                    &mut doc,
-                    &mut content_hash,
-                    &cache,
-                    &links_cache,
-                    &doc_generation,
-                    &mut has_unsaved,
-                    &unsaved_flag,
-                );
-                let _ = reply.send(res);
+            let res = render_page_rgba(&page, render.scale).and_then(|rendered| {
+                if render.request_gen != 0
+                    && render.request_gen < render_generation.load(Ordering::SeqCst)
+                {
+                    return Err(MobiError::Pdf("stale render cancelled".into()));
+                }
+                if let Ok(mut guard) = cache.lock() {
+                    guard.put(key, Arc::new(rendered.clone()));
+                }
+                Ok(rendered)
+            });
+            cb(res);
+        }
+        RenderReply::Bmp(cb) => {
+            if let Ok(mut guard) = cache.lock()
+                && let Some(hit) = guard.get_bmp(&key)
+            {
+                cb(Ok((*hit).clone()));
+                return;
             }
-            PdfCommand::HasUnsavedChanges { reply } => {
-                let _ = reply.send(has_unsaved);
-            }
+            let res = render_page_bmp(&page, render.scale).and_then(|bmp| {
+                if render.request_gen != 0
+                    && render.request_gen < render_generation.load(Ordering::SeqCst)
+                {
+                    return Err(MobiError::Pdf("stale render cancelled".into()));
+                }
+                if let Ok(mut guard) = cache.lock() {
+                    guard.put_bmp(key, Arc::new(bmp.clone()));
+                }
+                Ok(bmp)
+            });
+            cb(res);
         }
     }
 }
@@ -824,7 +1426,9 @@ fn switch_doc_inner(
     doc: &mut poppler::Document,
     content_hash: &mut String,
     cache: &Arc<Mutex<BoundedRenderCache>>,
+    text_cache: &Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: &Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
+    snapshot: &Arc<Mutex<PdfSnapshot>>,
     doc_generation: &Arc<AtomicU64>,
     has_unsaved: &mut bool,
     unsaved_flag: &Arc<AtomicBool>,
@@ -835,7 +1439,9 @@ fn switch_doc_inner(
         doc,
         content_hash,
         cache,
+        text_cache,
         links_cache,
+        snapshot,
         doc_generation,
         has_unsaved,
         unsaved_flag,
@@ -850,18 +1456,29 @@ fn reload_doc_inner(
     doc: &mut poppler::Document,
     content_hash: &mut String,
     cache: &Arc<Mutex<BoundedRenderCache>>,
+    text_cache: &Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: &Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
+    snapshot: &Arc<Mutex<PdfSnapshot>>,
     doc_generation: &Arc<AtomicU64>,
     has_unsaved: &mut bool,
     unsaved_flag: &Arc<AtomicBool>,
 ) -> Result<ReloadOutcome> {
-    let (new_doc, new_hash) = open_poppler_document(path)?;
+    let (new_doc, new_hash, new_bytes) = open_poppler_document_with_bytes(path)?;
     *doc = new_doc;
     *content_hash = new_hash;
     *has_unsaved = false;
     unsaved_flag.store(false, Ordering::SeqCst);
     let new_gen = doc_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut guard) = snapshot.lock() {
+        guard.doc_generation = new_gen;
+        guard.snapshot_version += 1;
+        guard.bytes = new_bytes;
+        guard.dirty_pages.clear();
+    }
     if let Ok(mut guard) = cache.lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = text_cache.lock() {
         guard.clear();
     }
     if let Ok(mut guard) = links_cache.lock() {
@@ -881,54 +1498,11 @@ fn trim_os_heap() {
     }
 }
 
-fn render_and_cache(
-    doc: &poppler::Document,
-    page_index: usize,
-    scale: f64,
-    doc_gen: u64,
-    request_gen: u64,
-    render_generation: &AtomicU64,
-    cache: &Arc<Mutex<BoundedRenderCache>>,
-) -> Result<RenderedPage> {
-    if request_gen != 0 && request_gen < render_generation.load(Ordering::SeqCst) {
-        return Err(MobiError::Pdf("stale render cancelled".into()));
-    }
-
-    let page = doc
-        .page(page_index as i32)
-        .ok_or(MobiError::PageOutOfRange(page_index))?;
-    let (pt_w, pt_h) = page.size();
-    let width_px = ((pt_w * scale).round() as i32).clamp(1, 8192) as u32;
-    let height_px = ((pt_h * scale).round() as i32).clamp(1, 8192) as u32;
-    let key = RenderCacheKey {
-        doc_generation: doc_gen,
-        page_index,
-        width_px,
-        height_px,
-    };
-
-    if let Ok(mut guard) = cache.lock()
-        && let Some(hit) = guard.get(&key)
-    {
-        return Ok((*hit).clone());
-    }
-
-    let rendered = render_page_rgba(&page, scale)?;
-    if request_gen != 0 && request_gen < render_generation.load(Ordering::SeqCst) {
-        return Err(MobiError::Pdf("stale render cancelled".into()));
-    }
-
-    if let Ok(mut guard) = cache.lock() {
-        guard.put(key, Arc::new(rendered.clone()));
-    }
-    Ok(rendered)
-}
-
 fn save_poppler_document(
     doc: &poppler::Document,
     target_path: &Path,
     self_write_guard: &Arc<Mutex<Option<Instant>>>,
-) -> Result<String> {
+) -> Result<(String, Arc<Vec<u8>>)> {
     let parent = target_path
         .parent()
         .ok_or_else(|| MobiError::Pdf("target PDF has no parent directory".into()))?;
@@ -961,12 +1535,30 @@ fn save_poppler_document(
         *guard = Some(Instant::now());
     }
 
-    compute_file_sha256(target_path)
+    let bytes = std::fs::read(target_path).map_err(|source| MobiError::Io {
+        path: target_path.to_path_buf(),
+        source,
+    })?;
+    let hash = compute_file_sha256_bytes(&bytes);
+    Ok((hash, Arc::new(bytes)))
 }
 
 /// Verify the file looks complete (`%PDF-` header and `%%EOF` marker in trailer)
 /// and open it with Poppler.
 pub fn open_poppler_document(path: &Path) -> Result<(poppler::Document, String)> {
+    let (doc, hash, _) = open_poppler_document_with_bytes(path)?;
+    Ok((doc, hash))
+}
+
+pub fn open_poppler_document_with_bytes(
+    path: &Path,
+) -> Result<(poppler::Document, String, Arc<Vec<u8>>)> {
+    let (shared, hash) = read_and_validate_pdf_bytes(path)?;
+    let doc = open_doc_from_shared(path, Arc::clone(&shared))?;
+    Ok((doc, hash, shared))
+}
+
+fn read_and_validate_pdf_bytes(path: &Path) -> Result<(Arc<Vec<u8>>, String)> {
     let bytes = std::fs::read(path).map_err(|source| MobiError::Io {
         path: path.to_path_buf(),
         source,
@@ -988,7 +1580,11 @@ pub fn open_poppler_document(path: &Path) -> Result<(poppler::Document, String)>
     }
 
     let hash = compute_file_sha256_bytes(&bytes);
-    let gbytes = glib::Bytes::from_owned(bytes);
+    Ok((Arc::new(bytes), hash))
+}
+
+fn open_doc_from_shared(path: &Path, shared: Arc<Vec<u8>>) -> Result<poppler::Document> {
+    let gbytes = glib::Bytes::from_owned(SharedPdfBytes(shared));
     let doc = poppler::Document::from_bytes(&gbytes, None).map_err(|e| MobiError::PdfOpen {
         path: path.to_path_buf(),
         message: e.to_string(),
@@ -1001,7 +1597,7 @@ pub fn open_poppler_document(path: &Path) -> Result<(poppler::Document, String)>
         });
     }
 
-    Ok((doc, hash))
+    Ok(doc)
 }
 
 /// Fast pre-check that avoids reading entire large files if a writer hasn't finished `%%EOF` yet.
@@ -1073,3 +1669,4 @@ fn build_metadata(
         has_unsaved_changes,
     }
 }
+

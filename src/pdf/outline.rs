@@ -31,14 +31,28 @@ pub struct DocumentOutline {
 /// Extract the PDF's native outline if present; otherwise fall back to
 /// font/layout-based automatic heading detection.
 pub fn extract_outline(doc: &poppler::Document) -> DocumentOutline {
-    let native = extract_native_outline(doc);
-    if !native.is_empty() {
-        return DocumentOutline {
-            source: OutlineSource::PdfOutline,
-            items: native,
-        };
+    if let Some(native) = extract_native_outline_only(doc) {
+        return native;
     }
 
+    detect_headings_outline(doc)
+}
+
+/// Fast-path native PDF outline extraction (returns `None` if no embedded outline exists).
+pub fn extract_native_outline_only(doc: &poppler::Document) -> Option<DocumentOutline> {
+    let native = extract_native_outline(doc);
+    if native.is_empty() {
+        None
+    } else {
+        Some(DocumentOutline {
+            source: OutlineSource::PdfOutline,
+            items: native,
+        })
+    }
+}
+
+/// Run heuristic font/layout heading detection for documents without a native PDF outline.
+pub fn detect_headings_outline(doc: &poppler::Document) -> DocumentOutline {
     let detected = detect_headings(doc);
     DocumentOutline {
         source: OutlineSource::AutoDetected,

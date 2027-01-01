@@ -8,5 +8,8 @@ pub use annotations::{
     list_document_highlights, remove_highlight_from_page,
 };
 pub use document::{DocumentMetadata, PageSize, PdfEngine, ReloadOutcome};
-pub use outline::{DocumentOutline, OutlineNode, OutlineSource, extract_outline};
-pub use renderer::{RenderCacheKey, RenderedPage};
+pub use outline::{
+    DocumentOutline, OutlineNode, OutlineSource, detect_headings_outline, extract_outline,
+    extract_native_outline_only,
+};
+pub use renderer::{RenderCacheKey, RenderedBmp, RenderedPage};

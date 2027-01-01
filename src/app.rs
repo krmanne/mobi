@@ -75,9 +75,19 @@ fn report_frontend_error(message: String) {
 }
 
 #[tauri::command]
-fn init_viewer(state: tauri::State<'_, AppState>) -> Result<InitialViewerPayload> {
+fn init_viewer(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<InitialViewerPayload> {
     let metadata = state.engine.metadata()?;
-    let outline = state.engine.outline()?;
+    let (outline, needs_auto_outline) = state.engine.native_outline_or_defer()?;
+    if needs_auto_outline {
+        let app_handle = app.clone();
+        let engine_for_outline = state.engine.clone();
+        let expected_gen = metadata.generation;
+        let _ = state.engine.detect_auto_outline_async(move |auto_outline| {
+            if engine_for_outline.doc_generation() == expected_gen {
+                let _ = app_handle.emit("outline-updated", auto_outline);
+            }
+        });
+    }
 
     if let Ok(mut guard) = state.content_hash.lock() {
         *guard = metadata.content_hash.clone();
@@ -160,18 +170,9 @@ async fn render_page(
     .await
     .map_err(|e| MobiError::Internal(format!("render task failed: {e}")))??;
 
-    log::debug!(
-        "rendered page {} ({}x{}, {} bytes, gen={})",
-        page_index,
-        rendered.width,
-        rendered.height,
-        rendered.packed_rgba.len(),
-        render_gen
-    );
-
-    Ok(tauri::ipc::Response::new(
-        rendered.packed_rgba.as_ref().clone(),
-    ))
+    Ok(tauri::ipc::Response::new(Arc::unwrap_or_clone(
+        rendered.packed_rgba,
+    )))
 }
 
 #[tauri::command]
@@ -735,6 +736,53 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
 
     tauri::Builder::default()
         .manage(app_state)
+        .register_asynchronous_uri_scheme_protocol("mobipage", |ctx, request, responder| {
+            let Some((doc_gen, page_index, scale, width_pt, height_pt, render_gen, priority)) =
+                parse_mobipage_uri(request.uri().path())
+            else {
+                let resp = tauri::http::Response::builder()
+                    .status(tauri::http::StatusCode::BAD_REQUEST)
+                    .body(Vec::new())
+                    .unwrap_or_default();
+                responder.respond(resp);
+                return;
+            };
+
+            let engine = ctx.app_handle().state::<AppState>().engine.clone();
+            engine.render_page_bmp_async(
+                doc_gen,
+                page_index,
+                scale,
+                width_pt,
+                height_pt,
+                render_gen,
+                priority,
+                move |res| match res {
+                    Ok(bmp) => {
+                        let bytes = Arc::unwrap_or_clone(bmp.bytes);
+                        let resp = tauri::http::Response::builder()
+                            .status(tauri::http::StatusCode::OK)
+                            .header(tauri::http::header::CONTENT_TYPE, "image/bmp")
+                            .header(tauri::http::header::CACHE_CONTROL, "no-store")
+                            .body(bytes)
+                            .unwrap_or_default();
+                        responder.respond(resp);
+                    }
+                    Err(err) => {
+                        let status = if err.to_string().contains("stale") {
+                            tauri::http::StatusCode::CONFLICT
+                        } else {
+                            tauri::http::StatusCode::INTERNAL_SERVER_ERROR
+                        };
+                        let resp = tauri::http::Response::builder()
+                            .status(status)
+                            .body(err.to_string().into_bytes())
+                            .unwrap_or_default();
+                        responder.respond(resp);
+                    }
+                },
+            );
+        })
         .setup(move |app| {
             let window_title = format!("mobi — {file_name}");
             let _window = WebviewWindowBuilder::new(
@@ -821,6 +869,22 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
         .map_err(|e| MobiError::Internal(format!("Tauri runtime error: {e}")))?;
 
     Ok(())
+}
+
+fn parse_mobipage_uri(path: &str) -> Option<(u64, usize, f64, f64, f64, u64, u8)> {
+    // Expected path: /p/<doc_gen>/<page_index>/<scale_micros>/<w_pt_milli>/<h_pt_milli>/<render_gen>/<priority>
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if parts.len() != 8 || parts[0] != "p" {
+        return None;
+    }
+    let doc_gen = parts[1].parse::<u64>().ok()?;
+    let page_index = parts[2].parse::<usize>().ok()?;
+    let scale = (parts[3].parse::<u64>().ok()? as f64) / 1_000_000.0;
+    let width_pt = (parts[4].parse::<u64>().ok()? as f64) / 1_000.0;
+    let height_pt = (parts[5].parse::<u64>().ok()? as f64) / 1_000.0;
+    let render_gen = parts[6].parse::<u64>().ok()?;
+    let priority = parts[7].parse::<u8>().ok()?;
+    Some((doc_gen, page_index, scale, width_pt, height_pt, render_gen, priority))
 }
 
 impl Drop for AppState {

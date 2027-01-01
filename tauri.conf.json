@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost mobipage: http://mobipage.localhost; img-src 'self' data: blob: mobipage: http://mobipage.localhost; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {
