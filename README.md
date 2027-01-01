@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./icons/icon.png" alt="Project Banner" width="800">
+  <img src="./icons/icon.png" alt="Project Banner" width="400">
 </p>
 
 <h1 align="center">Mobi</h1>
