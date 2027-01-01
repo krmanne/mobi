@@ -1,24 +1,22 @@
 <p align="center">
-  <img src="./icons/icon.png" alt="Project Banner" width="400">
+  <img src="./icons/icon.png" alt="Project Banner" width="200">
 </p>
 
 <h1 align="center">Mobi</h1>
 
+<h3 align="center">
+  <a href="#installation-and-building">Installation and Building</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#keybindings">Keybindings</a> ·
+  <a href="#configuration">Configuration</a> <br>
+  <a href="#architecture">Architecture</a> ·
+  <a href="#development-and-contribution">Development and Contribution</a>
+</h3>
+
 <p>
 A lightweight, keyboard-driven desktop PDF viewer written in Rust. It uses **Tauri 2** with the system WebKitGTK WebView, `poppler-glib` through `poppler-rs`, and `cairo-rs` for PDF rendering and annotation/outline extraction. A minimal TypeScript frontend provides virtualized canvas display and pointer interaction.
 </p>
-
-## Table of Contents
-
-| Section                                                       | Description                                             |
-| ------------------------------------------------------------- | ------------------------------------------------------- |
-| [Installation and Building](#installation-and-building)       | Prerequisites, build, install, and uninstall            |
-| [Usage](#usage)                                               | Opening PDFs, CLI options, and terminal detachment      |
-| [Features](#features)                                         | Viewer, navigation, annotations, links, and live reload |
-| [Keybindings](#keybindings)                                   | Default keyboard shortcuts                              |
-| [Configuration](#configuration)                               | Keybinding syntax, customization, and live reload       |
-| [Architecture](#architecture)                                 | Project structure and core dependencies                 |
-| [Development and Contribution](#development-and-contribution) | Build, test, format, and lint                           |
 
 ## Installation and Building
 
