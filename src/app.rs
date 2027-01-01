@@ -153,6 +153,16 @@ fn bump_render_generation(state: tauri::State<'_, AppState>) -> u64 {
 }
 
 #[tauri::command]
+fn set_render_focus(
+    state: tauri::State<'_, AppState>,
+    page_index: usize,
+    scale: f64,
+    render_gen: u64,
+) {
+    state.engine.set_render_focus(page_index, scale, render_gen);
+}
+
+#[tauri::command]
 async fn render_page(
     state: tauri::State<'_, AppState>,
     page_index: usize,
@@ -749,6 +759,9 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
             };
 
             let engine = ctx.app_handle().state::<AppState>().engine.clone();
+            if priority == 0 && (doc_gen == 0 || doc_gen == engine.doc_generation()) {
+                engine.set_render_focus(page_index, scale, render_gen);
+            }
             engine.render_page_bmp_async(
                 doc_gen,
                 page_index,
@@ -843,6 +856,7 @@ fn run_inner(launch: LaunchConfig, notifier: &mut StartupNotifier) -> Result<()>
             init_viewer,
             report_frontend_error,
             bump_render_generation,
+            set_render_focus,
             render_page,
             get_page_text_layout,
             get_page_links,

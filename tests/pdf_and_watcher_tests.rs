@@ -2,7 +2,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use mobi::keybinds::{HighlightColor, KeybindManager};
-use mobi::pdf::{OutlineSource, PdfEngine};
+use mobi::pdf::{CenterOutIter, OutlineSource, PdfEngine, RenderFormat};
 use mobi::watcher::{WatcherHandles, spawn_keybind_watcher, spawn_pdf_watcher};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 use tempfile::TempDir;
@@ -374,4 +374,91 @@ fn async_bmp_pipeline_matches_rgba_pixels_and_defers_auto_outline() {
     });
     let stale_res = srx.recv_timeout(Duration::from_secs(1)).unwrap();
     assert!(stale_res.is_err());
+}
+
+#[test]
+fn center_out_iterator_produces_alternating_bounded_order() {
+    let mid: Vec<usize> = CenterOutIter::new(14, 100).take(9).collect();
+    assert_eq!(mid, vec![14, 13, 15, 12, 16, 11, 17, 10, 18]);
+
+    let start: Vec<usize> = CenterOutIter::new(0, 5).collect();
+    assert_eq!(start, vec![0, 1, 2, 3, 4]);
+
+    let end: Vec<usize> = CenterOutIter::new(4, 5).collect();
+    assert_eq!(end, vec![4, 3, 2, 1, 0]);
+
+    let clamped: Vec<usize> = CenterOutIter::new(99, 5).collect();
+    assert_eq!(clamped, vec![4, 3, 2, 1, 0]);
+
+    let single: Vec<usize> = CenterOutIter::new(0, 1).collect();
+    assert_eq!(single, vec![0]);
+
+    let empty: Vec<usize> = CenterOutIter::new(0, 0).collect();
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn center_out_progressive_scheduler_caches_around_focus_and_recenters_on_jump() {
+    let dir = TempDir::new().unwrap();
+    let pdf_path = dir.path().join("center_out.pdf");
+    std::fs::write(&pdf_path, build_sample_pdf(false, 30, "CenterOut")).unwrap();
+
+    // 24 MiB budget (~1.85 MiB/page @ 1.0x -> 3/4 budget window is ~9 pages around focus).
+    let engine = PdfEngine::open_with_budget(&pdf_path, 64, 24 * 1024 * 1024).unwrap();
+    let meta = engine.metadata().unwrap();
+    let sz = &meta.page_sizes[0];
+
+    // Focus initial viewing position on page 14.
+    engine.set_render_focus(14, 1.0, 1);
+
+    // Wait up to 4s for progressive center-out workers to populate center + immediate neighbors.
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        if [14, 13, 15, 12, 16]
+            .iter()
+            .all(|&p| engine.is_page_cached(p, 1.0, sz.width, sz.height, RenderFormat::Bmp))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    for p in [14, 13, 15, 12, 16] {
+        assert!(
+            engine.is_page_cached(p, 1.0, sz.width, sz.height, RenderFormat::Bmp),
+            "expected page {p} to be cached around focus 14"
+        );
+    }
+    // Distant pages outside the budget window must not be eagerly rendered.
+    assert!(!engine.is_page_cached(0, 1.0, sz.width, sz.height, RenderFormat::Bmp));
+    assert!(!engine.is_page_cached(29, 1.0, sz.width, sz.height, RenderFormat::Bmp));
+    assert!(engine.cache_bytes() <= 24 * 1024 * 1024);
+
+    // Jump to page 25: scheduler should re-center around 25 -> 24 -> 26 -> 23 -> 27.
+    engine.set_render_focus(25, 1.0, 1);
+    let jump_deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < jump_deadline {
+        if [25, 24, 26, 23, 27]
+            .iter()
+            .all(|&p| engine.is_page_cached(p, 1.0, sz.width, sz.height, RenderFormat::Bmp))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    for p in [25, 24, 26, 23, 27] {
+        assert!(
+            engine.is_page_cached(p, 1.0, sz.width, sz.height, RenderFormat::Bmp),
+            "expected page {p} to be cached after jumping to focus 25"
+        );
+    }
+    assert!(engine.cache_bytes() <= 24 * 1024 * 1024);
+
+    // Foreground request for a center-out cached page hits cache immediately without error.
+    let (tx, rx) = mpsc::channel();
+    engine.render_page_bmp_async(meta.generation, 25, 1.0, sz.width, sz.height, 1, 0, move |res| {
+        let _ = tx.send(res);
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(500)).unwrap().is_ok());
 }

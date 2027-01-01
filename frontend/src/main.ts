@@ -410,6 +410,7 @@ class MobiViewer {
   private lastAnchor = { page: 0, y_ratio: 0, x_ratio: 0 };
   private initialized = false;
   private positionSaveTimer: number | null = null;
+  private lastFocusKey = "";
 
   async init(): Promise<void> {
     const payload = await invoke<InitialViewerPayload>("init_viewer");
@@ -982,13 +983,24 @@ class MobiViewer {
       if (bot >= viewTop && top <= viewBot) {
         slot.visible = true;
         visibleSlots.push(slot);
+      } else {
+        slot.visible = false;
+        if (Math.abs(slot.index - this.currentPage) > 2 && slot.pendingImg) {
+          slot.pendingImg.src = "";
+          slot.pendingImg = null;
+          slot.activeRenderPromise = null;
+          slot.activeRenderGen = 0;
+        }
       }
     }
 
-    // Prioritize current page first, then remaining visible pages, then immediate neighbors.
-    visibleSlots.sort(
-      (a, b) => Math.abs(a.index - this.currentPage) - Math.abs(b.index - this.currentPage)
-    );
+    // Center-out visible order: currentPage, currentPage - 1, currentPage + 1, ...
+    visibleSlots.sort((a, b) => {
+      const da = Math.abs(a.index - this.currentPage);
+      const db = Math.abs(b.index - this.currentPage);
+      if (da !== db) return da - db;
+      return (a.index > this.currentPage ? 1 : 0) - (b.index > this.currentPage ? 1 : 0);
+    });
     for (const slot of visibleSlots) {
       const prio = slot.index === this.currentPage ? 0 : 1;
       void this.ensurePageRendered(slot, false, prio).then(() => {
@@ -999,14 +1011,35 @@ class MobiViewer {
       });
     }
 
-    const nextIdx = this.currentPage + 1;
-    const prevIdx = this.currentPage - 1;
-    for (const idx of [nextIdx, prevIdx]) {
+    // Immediate alternating adjacent prefetch (left before right) if not already in viewport.
+    for (const idx of [this.currentPage - 1, this.currentPage + 1]) {
       const adj = this.slots[idx];
       if (adj && !adj.visible) {
         void this.ensurePageRendered(adj, false, 2);
       }
     }
+
+    this.syncRenderFocus(this.currentPage);
+  }
+
+  private targetRenderScale(): number {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    return this.zoom * dpr;
+  }
+
+  private syncRenderFocus(centerPage = this.currentPage): void {
+    if (!this.metadata || this.metadata.page_count === 0) return;
+    const clamped = Math.max(0, Math.min(centerPage, this.metadata.page_count - 1));
+    const scale = this.targetRenderScale();
+    const scaleMicros = Math.max(1, Math.round(scale * 1_000_000));
+    const key = `${this.metadata.generation}:${clamped}:${scaleMicros}:${this.renderGen}`;
+    if (key === this.lastFocusKey) return;
+    this.lastFocusKey = key;
+    void invoke("set_render_focus", {
+      pageIndex: clamped,
+      scale,
+      renderGen: this.renderGen,
+    }).catch(() => {});
   }
 
   private disposeSlotResources(slot: PageSlotState): void {
@@ -2045,8 +2078,15 @@ class MobiViewer {
     if (maxScrollX > 0) {
       this.viewport.scrollLeft = maxScrollX * Math.min(1, Math.max(0, xRatio));
     }
+    const pageChanged = this.currentPage !== page;
     this.currentPage = page;
     this.updateHud();
+    if (this.initialized) {
+      this.syncRenderFocus(page);
+      if (pageChanged) {
+        this.renderVisibleAndAdjacent();
+      }
+    }
   }
 
   private updateCurrentPageFromScroll(): void {
@@ -2067,6 +2107,17 @@ class MobiViewer {
     if (this.currentPage !== lo) {
       this.currentPage = lo;
       this.updateHud();
+      if (this.initialized) {
+        this.syncRenderFocus(lo);
+        for (const slot of this.slots) {
+          if (Math.abs(slot.index - lo) > 2 && slot.pendingImg) {
+            slot.pendingImg.src = "";
+            slot.pendingImg = null;
+            slot.activeRenderPromise = null;
+            slot.activeRenderGen = 0;
+          }
+        }
+      }
     }
   }
 

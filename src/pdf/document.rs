@@ -26,6 +26,80 @@ use crate::pdf::renderer::{
     RenderCacheKey, RenderedBmp, RenderedPage, render_page_bmp, render_page_rgba,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RenderFormat {
+    Rgba = 0,
+    Bmp = 1,
+}
+
+impl RenderFormat {
+    fn tag(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Yields valid page indices outward from `center` in alternating order:
+/// `center`, `center - 1`, `center + 1`, `center - 2`, `center + 2`, ...
+#[derive(Debug, Clone)]
+pub struct CenterOutIter {
+    center: usize,
+    page_count: usize,
+    radius: usize,
+    emit_right: bool,
+    yielded_center: bool,
+}
+
+impl CenterOutIter {
+    pub fn new(center: usize, page_count: usize) -> Self {
+        let clamped = if page_count == 0 {
+            0
+        } else {
+            center.min(page_count - 1)
+        };
+        Self {
+            center: clamped,
+            page_count,
+            radius: 1,
+            emit_right: false,
+            yielded_center: false,
+        }
+    }
+}
+
+impl Iterator for CenterOutIter {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.page_count == 0 {
+            return None;
+        }
+        if !self.yielded_center {
+            self.yielded_center = true;
+            return Some(self.center);
+        }
+        loop {
+            let left_ok = self.center >= self.radius;
+            let right_ok = self.center + self.radius < self.page_count;
+            if !left_ok && !right_ok {
+                return None;
+            }
+            if !self.emit_right {
+                self.emit_right = true;
+                if left_ok {
+                    return Some(self.center - self.radius);
+                }
+            } else {
+                self.emit_right = false;
+                let r = self.radius;
+                self.radius += 1;
+                if right_ok {
+                    return Some(self.center + r);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PageSize {
     pub width: f64,
@@ -164,6 +238,14 @@ impl BoundedRenderCache {
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
     }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn contains(&self, key: &RenderCacheKey, format: RenderFormat) -> bool {
+        self.lru.contains(&(*key, format.tag()))
+    }
 }
 
 /// Zero-copy shared backing buffer passed to `glib::Bytes::from_owned`.
@@ -180,6 +262,7 @@ struct PdfSnapshot {
     doc_generation: u64,
     snapshot_version: u64,
     bytes: Arc<Vec<u8>>,
+    page_sizes: Vec<PageSize>,
     dirty_pages: HashSet<usize>,
 }
 
@@ -280,14 +363,52 @@ impl RenderReply {
     }
 }
 
+type InFlightKey = (u64, usize, u32, u32, u8);
+
 struct QueuedRender {
     seq: u64,
     priority: u8,
     request_gen: u64,
+    focus_gen: u64,
     doc_generation: u64,
     page_index: usize,
     scale: f64,
-    reply: RenderReply,
+    key: InFlightKey,
+    waiters: Vec<RenderReply>,
+}
+
+struct CenterOutSession {
+    focus_gen: u64,
+    doc_generation: u64,
+    request_gen: u64,
+    center_page: usize,
+    scale: f64,
+    scale_micros: u64,
+    format: RenderFormat,
+    page_sizes: Vec<PageSize>,
+    iter: CenterOutIter,
+    deferred_dirty: VecDeque<usize>,
+    remaining_pages: usize,
+}
+
+impl CenterOutSession {
+    fn next_candidate(&mut self, allow_dirty: bool, dirty_pages: &HashSet<usize>) -> Option<usize> {
+        if allow_dirty
+            && let Some(p) = self.deferred_dirty.pop_front()
+        {
+            return Some(p);
+        }
+        while self.remaining_pages > 0 {
+            let p = self.iter.next()?;
+            self.remaining_pages -= 1;
+            if !allow_dirty && dirty_pages.contains(&p) {
+                self.deferred_dirty.push_back(p);
+                continue;
+            }
+            return Some(p);
+        }
+        None
+    }
 }
 
 enum PrimaryTask {
@@ -305,6 +426,10 @@ struct WorkQueueState {
     control: VecDeque<ControlCommand>,
     renders: Vec<QueuedRender>,
     queries: VecDeque<QueryCommand>,
+    in_flight: HashMap<InFlightKey, Vec<RenderReply>>,
+    center_out: Option<CenterOutSession>,
+    center_page: usize,
+    focus_gen: u64,
     closed: bool,
     seq: u64,
 }
@@ -314,6 +439,16 @@ struct WorkQueue {
     cv: Condvar,
 }
 
+struct RenderFocusRequest {
+    center_page: usize,
+    scale: f64,
+    request_gen: u64,
+    doc_generation: u64,
+    page_sizes: Vec<PageSize>,
+    cache_max_bytes: usize,
+    format: RenderFormat,
+}
+
 impl WorkQueue {
     fn new() -> Self {
         Self {
@@ -321,6 +456,10 @@ impl WorkQueue {
                 control: VecDeque::new(),
                 renders: Vec::new(),
                 queries: VecDeque::new(),
+                in_flight: HashMap::new(),
+                center_out: None,
+                center_page: 0,
+                focus_gen: 1,
                 closed: false,
                 seq: 0,
             }),
@@ -331,11 +470,95 @@ impl WorkQueue {
     fn close(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.closed = true;
+            guard.center_out = None;
             for r in guard.renders.drain(..) {
-                r.reply.send_stale();
+                for w in r.waiters {
+                    w.send_stale();
+                }
+            }
+            for (_, waiters) in guard.in_flight.drain() {
+                for w in waiters {
+                    w.send_stale();
+                }
             }
             self.cv.notify_all();
         }
+    }
+
+    fn clear_center_out(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.focus_gen += 1;
+            guard.center_out = None;
+            let focus_gen = guard.focus_gen;
+            Self::prune_obsolete_prefetch_locked(&mut guard.renders, focus_gen);
+        }
+    }
+
+    fn current_focus_gen(&self) -> u64 {
+        self.state.lock().map(|g| g.focus_gen).unwrap_or(0)
+    }
+
+    fn take_in_flight_waiters(&self, key: &InFlightKey) -> Vec<RenderReply> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|mut g| g.in_flight.remove(key))
+            .unwrap_or_default()
+    }
+
+    fn set_render_focus(&self, req: RenderFocusRequest) {
+        let RenderFocusRequest {
+            center_page,
+            scale,
+            request_gen,
+            doc_generation,
+            page_sizes,
+            cache_max_bytes,
+            format,
+        } = req;
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if guard.closed || page_sizes.is_empty() {
+            return;
+        }
+        let clamped_center = center_page.min(page_sizes.len() - 1);
+        let scale_micros = (scale * 1_000_000.0).round().max(1.0) as u64;
+        if let Some(cur) = &guard.center_out
+            && cur.doc_generation == doc_generation
+            && cur.center_page == clamped_center
+            && cur.scale_micros == scale_micros
+            && cur.request_gen == request_gen
+            && cur.format == format
+        {
+            return;
+        }
+
+        guard.focus_gen += 1;
+        guard.center_page = clamped_center;
+        let new_focus_gen = guard.focus_gen;
+        Self::prune_obsolete_prefetch_locked(&mut guard.renders, new_focus_gen);
+
+        let center_sz = &page_sizes[clamped_center];
+        let w = ((center_sz.width * scale).round() as usize).clamp(1, 8192);
+        let h = ((center_sz.height * scale).round() as usize).clamp(1, 8192);
+        let est_bytes = w * h * 4 + 64;
+        let max_focus_pages = ((cache_max_bytes * 3 / 4) / est_bytes.max(1)).clamp(1, page_sizes.len());
+
+        guard.center_out = Some(CenterOutSession {
+            focus_gen: new_focus_gen,
+            doc_generation,
+            request_gen,
+            center_page: clamped_center,
+            scale,
+            scale_micros,
+            format,
+            iter: CenterOutIter::new(clamped_center, page_sizes.len()),
+            page_sizes,
+            deferred_dirty: VecDeque::new(),
+            remaining_pages: max_focus_pages,
+        });
+        self.cv.notify_all();
     }
 
     fn push_control(&self, cmd: ControlCommand) -> Result<()> {
@@ -369,6 +592,8 @@ impl WorkQueue {
         &self,
         page_index: usize,
         scale: f64,
+        pt_w: f64,
+        pt_h: f64,
         request_gen: u64,
         doc_generation: u64,
         priority: u8,
@@ -387,18 +612,48 @@ impl WorkQueue {
             return Ok(());
         }
 
-        // Prune obsolete queued renders for older zoom generations or duplicate page+format requests.
         Self::prune_stale_locked(&mut guard.renders, latest_gen);
+
+        let cache_key = make_cache_key(doc_generation, page_index, pt_w, pt_h, scale);
         let fmt_tag = reply.format_tag();
+        let flight_key: InFlightKey = (
+            cache_key.doc_generation,
+            cache_key.page_index,
+            cache_key.width_px,
+            cache_key.height_px,
+            fmt_tag,
+        );
+
+        // Coalesce if an identical render is already in-flight on a worker.
+        if let Some(waiters) = guard.in_flight.get_mut(&flight_key) {
+            waiters.push(reply);
+            return Ok(());
+        }
+
+        // Coalesce or replace queued renders for the same page and format.
+        if let Some(existing) = guard
+            .renders
+            .iter_mut()
+            .find(|item| item.key == flight_key)
+        {
+            existing.priority = existing.priority.min(priority);
+            existing.request_gen = existing.request_gen.max(request_gen);
+            existing.waiters.push(reply);
+            self.cv.notify_all();
+            return Ok(());
+        }
+
         let mut i = 0;
         while i < guard.renders.len() {
             let item = &guard.renders[i];
             if item.page_index == page_index
-                && item.reply.format_tag() == fmt_tag
+                && item.key.4 == fmt_tag
                 && item.request_gen <= request_gen
             {
                 let displaced = guard.renders.swap_remove(i);
-                displaced.reply.send_stale();
+                for w in displaced.waiters {
+                    w.send_stale();
+                }
             } else {
                 i += 1;
             }
@@ -406,14 +661,17 @@ impl WorkQueue {
 
         let seq = guard.seq;
         guard.seq += 1;
+        let focus_gen = guard.focus_gen;
         guard.renders.push(QueuedRender {
             seq,
             priority,
             request_gen,
+            focus_gen,
             doc_generation,
             page_index,
             scale,
-            reply,
+            key: flight_key,
+            waiters: vec![reply],
         });
         self.cv.notify_all();
         Ok(())
@@ -422,6 +680,12 @@ impl WorkQueue {
     fn prune_stale(&self, latest_gen: u64) {
         if let Ok(mut guard) = self.state.lock() {
             Self::prune_stale_locked(&mut guard.renders, latest_gen);
+            if let Some(cur) = &guard.center_out
+                && cur.request_gen != 0
+                && cur.request_gen < latest_gen
+            {
+                guard.center_out = None;
+            }
         }
     }
 
@@ -430,7 +694,24 @@ impl WorkQueue {
         while i < renders.len() {
             if renders[i].request_gen != 0 && renders[i].request_gen < latest_gen {
                 let stale = renders.swap_remove(i);
-                stale.reply.send_stale();
+                for w in stale.waiters {
+                    w.send_stale();
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn prune_obsolete_prefetch_locked(renders: &mut Vec<QueuedRender>, current_focus_gen: u64) {
+        let mut i = 0;
+        while i < renders.len() {
+            let item = &renders[i];
+            if item.priority >= 2 && item.waiters.is_empty() && item.focus_gen < current_focus_gen {
+                let obsolete = renders.swap_remove(i);
+                for w in obsolete.waiters {
+                    w.send_stale();
+                }
             } else {
                 i += 1;
             }
@@ -439,6 +720,8 @@ impl WorkQueue {
 
     fn pick_best_render(
         renders: &mut Vec<QueuedRender>,
+        center_page: usize,
+        max_priority: u8,
         dirty_pages: Option<&HashSet<usize>>,
         required_doc_gen: Option<u64>,
     ) -> Option<QueuedRender> {
@@ -446,6 +729,9 @@ impl WorkQueue {
             .iter()
             .enumerate()
             .filter(|(_, item)| {
+                if item.priority > max_priority {
+                    return false;
+                }
                 if let Some(dirty) = dirty_pages
                     && dirty.contains(&item.page_index)
                 {
@@ -461,6 +747,12 @@ impl WorkQueue {
             .min_by(|(_, a), (_, b)| {
                 a.priority
                     .cmp(&b.priority)
+                    .then_with(|| {
+                        a.page_index
+                            .abs_diff(center_page)
+                            .cmp(&b.page_index.abs_diff(center_page))
+                    })
+                    .then_with(|| (a.page_index > center_page).cmp(&(b.page_index > center_page)))
                     .then_with(|| b.request_gen.cmp(&a.request_gen))
                     .then_with(|| a.seq.cmp(&b.seq))
             })
@@ -468,7 +760,95 @@ impl WorkQueue {
         Some(renders.swap_remove(best_idx))
     }
 
-    fn pop_next_primary(&self, render_generation: &AtomicU64) -> Option<PrimaryTask> {
+    fn pop_next_center_out_locked(
+        guard: &mut WorkQueueState,
+        cache: &Mutex<BoundedRenderCache>,
+        allow_dirty: bool,
+        dirty_pages: &HashSet<usize>,
+        current_doc_gen: u64,
+        latest_render_gen: u64,
+        max_radius: Option<usize>,
+    ) -> Option<QueuedRender> {
+        let session = guard.center_out.as_mut()?;
+        if session.doc_generation != current_doc_gen
+            || (session.request_gen != 0 && session.request_gen < latest_render_gen)
+        {
+            guard.center_out = None;
+            return None;
+        }
+
+        loop {
+            if let Some(limit) = max_radius
+                && !session.deferred_dirty.front().is_some_and(|p| p.abs_diff(session.center_page) <= limit)
+                && session.iter.radius > limit
+                && session.iter.yielded_center
+            {
+                return None;
+            }
+            let Some(page_index) = session.next_candidate(allow_dirty, dirty_pages) else {
+                if allow_dirty || session.deferred_dirty.is_empty() {
+                    guard.center_out = None;
+                }
+                return None;
+            };
+            let sz = session
+                .page_sizes
+                .get(page_index)
+                .cloned()
+                .unwrap_or(PageSize {
+                    width: 612.0,
+                    height: 792.0,
+                });
+            let cache_key = make_cache_key(
+                session.doc_generation,
+                page_index,
+                sz.width,
+                sz.height,
+                session.scale,
+            );
+            let flight_key: InFlightKey = (
+                cache_key.doc_generation,
+                cache_key.page_index,
+                cache_key.width_px,
+                cache_key.height_px,
+                session.format.tag(),
+            );
+
+            if let Ok(c) = cache.lock()
+                && c.contains(&cache_key, session.format)
+            {
+                continue;
+            }
+            if guard.in_flight.contains_key(&flight_key)
+                || guard.renders.iter().any(|r| r.key == flight_key)
+            {
+                continue;
+            }
+
+            let seq = guard.seq;
+            guard.seq += 1;
+            let dist = page_index.abs_diff(session.center_page);
+            let prio = if dist <= 1 { 2 } else { 3 };
+            return Some(QueuedRender {
+                seq,
+                priority: prio,
+                request_gen: session.request_gen,
+                focus_gen: session.focus_gen,
+                doc_generation: session.doc_generation,
+                page_index,
+                scale: session.scale,
+                key: flight_key,
+                waiters: Vec::new(),
+            });
+        }
+    }
+
+    fn pop_next_primary(
+        &self,
+        render_generation: &AtomicU64,
+        snapshot: &Mutex<PdfSnapshot>,
+        cache: &Mutex<BoundedRenderCache>,
+    ) -> Option<PrimaryTask> {
         let mut guard = self.state.lock().ok()?;
         loop {
             if let Some(cmd) = guard.control.pop_front() {
@@ -477,13 +857,55 @@ impl WorkQueue {
 
             let latest_gen = render_generation.load(Ordering::SeqCst);
             Self::prune_stale_locked(&mut guard.renders, latest_gen);
+            let center_page = guard.center_page;
+            let (doc_gen, dirty_pages) = snapshot
+                .lock()
+                .map(|s| (s.doc_generation, s.dirty_pages.clone()))
+                .unwrap_or_default();
 
-            if let Some(render) = Self::pick_best_render(&mut guard.renders, None, None) {
+            if let Some(render) = Self::pick_best_render(&mut guard.renders, center_page, 1, None, None) {
+                guard.in_flight.entry(render.key).or_default();
+                return Some(PrimaryTask::Render(render));
+            }
+
+            if let Some(render) = Self::pick_best_render(&mut guard.renders, center_page, 2, None, None) {
+                guard.in_flight.entry(render.key).or_default();
+                return Some(PrimaryTask::Render(render));
+            }
+
+            if let Some(render) = Self::pop_next_center_out_locked(
+                &mut guard,
+                cache,
+                true,
+                &dirty_pages,
+                doc_gen,
+                latest_gen,
+                Some(1),
+            ) {
+                guard.in_flight.entry(render.key).or_default();
                 return Some(PrimaryTask::Render(render));
             }
 
             if let Some(query) = guard.queries.pop_front() {
                 return Some(PrimaryTask::Query(query));
+            }
+
+            if let Some(render) = Self::pick_best_render(&mut guard.renders, center_page, u8::MAX, None, None) {
+                guard.in_flight.entry(render.key).or_default();
+                return Some(PrimaryTask::Render(render));
+            }
+
+            if let Some(render) = Self::pop_next_center_out_locked(
+                &mut guard,
+                cache,
+                true,
+                &dirty_pages,
+                doc_gen,
+                latest_gen,
+                None,
+            ) {
+                guard.in_flight.entry(render.key).or_default();
+                return Some(PrimaryTask::Render(render));
             }
 
             if guard.closed {
@@ -497,25 +919,56 @@ impl WorkQueue {
         &self,
         render_generation: &AtomicU64,
         snapshot: &Mutex<PdfSnapshot>,
+        cache: &Mutex<BoundedRenderCache>,
     ) -> Option<PoolTask> {
         let mut guard = self.state.lock().ok()?;
         loop {
             let latest_gen = render_generation.load(Ordering::SeqCst);
             Self::prune_stale_locked(&mut guard.renders, latest_gen);
+            let center_page = guard.center_page;
 
             let (doc_gen, dirty_pages) = snapshot
                 .lock()
                 .map(|s| (s.doc_generation, s.dirty_pages.clone()))
                 .unwrap_or_default();
 
-            if let Some(render) =
-                Self::pick_best_render(&mut guard.renders, Some(&dirty_pages), Some(doc_gen))
-            {
+            if let Some(render) = Self::pick_best_render(
+                &mut guard.renders,
+                center_page,
+                1,
+                Some(&dirty_pages),
+                Some(doc_gen),
+            ) {
+                guard.in_flight.entry(render.key).or_default();
                 return Some(PoolTask::Render(render));
             }
 
-            // Only pop read-only queries after queued bitmaps so text/links never stall rendering.
-            if guard.renders.is_empty()
+            if let Some(render) = Self::pick_best_render(
+                &mut guard.renders,
+                center_page,
+                2,
+                Some(&dirty_pages),
+                Some(doc_gen),
+            ) {
+                guard.in_flight.entry(render.key).or_default();
+                return Some(PoolTask::Render(render));
+            }
+
+            if let Some(render) = Self::pop_next_center_out_locked(
+                &mut guard,
+                cache,
+                false,
+                &dirty_pages,
+                doc_gen,
+                latest_gen,
+                Some(1),
+            ) {
+                guard.in_flight.entry(render.key).or_default();
+                return Some(PoolTask::Render(render));
+            }
+
+            // Only pop read-only queries after foreground/adjacent bitmaps so text/links never stall rendering.
+            if !guard.renders.iter().any(|r| r.priority <= 2)
                 && let Some(pos) = guard.queries.iter().position(|q| match q.dirty_page() {
                     Some(p) => !dirty_pages.contains(&p),
                     None => dirty_pages.is_empty(),
@@ -523,6 +976,30 @@ impl WorkQueue {
                 && let Some(query) = guard.queries.remove(pos)
             {
                 return Some(PoolTask::Query(query));
+            }
+
+            if let Some(render) = Self::pick_best_render(
+                &mut guard.renders,
+                center_page,
+                u8::MAX,
+                Some(&dirty_pages),
+                Some(doc_gen),
+            ) {
+                guard.in_flight.entry(render.key).or_default();
+                return Some(PoolTask::Render(render));
+            }
+
+            if let Some(render) = Self::pop_next_center_out_locked(
+                &mut guard,
+                cache,
+                false,
+                &dirty_pages,
+                doc_gen,
+                latest_gen,
+                None,
+            ) {
+                guard.in_flight.entry(render.key).or_default();
+                return Some(PoolTask::Render(render));
             }
 
             if guard.closed {
@@ -551,6 +1028,7 @@ pub struct PdfEngine {
     cache: Arc<Mutex<BoundedRenderCache>>,
     text_cache: Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
+    snapshot: Arc<Mutex<PdfSnapshot>>,
     doc_generation: Arc<AtomicU64>,
     render_generation: Arc<AtomicU64>,
     self_write_guard: Arc<Mutex<Option<Instant>>>,
@@ -587,11 +1065,12 @@ impl PdfEngine {
             doc_generation: 1,
             snapshot_version: 1,
             bytes: Arc::clone(&shared_bytes),
+            page_sizes: Vec::new(),
             dirty_pages: HashSet::new(),
         }));
 
         // Primary mutable worker opens and owns the mutable Poppler document on its thread.
-        let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<Vec<PageSize>>>();
         let primary_queue = Arc::clone(&queue);
         let primary_bytes = Arc::clone(&shared_bytes);
         let primary_canonical = canonical.clone();
@@ -609,7 +1088,8 @@ impl PdfEngine {
             .spawn(move || {
                 let doc = match open_doc_from_shared(&primary_canonical, primary_bytes) {
                     Ok(doc) => {
-                        let _ = init_tx.send(Ok(()));
+                        let sizes = collect_page_sizes(&doc);
+                        let _ = init_tx.send(Ok(sizes));
                         doc
                     }
                     Err(err) => {
@@ -634,9 +1114,12 @@ impl PdfEngine {
             })
             .map_err(|e| MobiError::Internal(format!("failed to spawn primary PDF worker: {e}")))?;
 
-        init_rx
+        let initial_sizes = init_rx
             .recv()
             .map_err(|_| MobiError::Internal("PDF worker exited during init".into()))??;
+        if let Ok(mut guard) = snapshot.lock() {
+            guard.page_sizes = initial_sizes;
+        }
 
         // Parallel read-only render/query worker pool (total 2..=4 workers).
         let total_workers = thread::available_parallelism()
@@ -675,6 +1158,7 @@ impl PdfEngine {
             cache,
             text_cache,
             links_cache,
+            snapshot,
             doc_generation,
             render_generation,
             self_write_guard,
@@ -786,6 +1270,8 @@ impl PdfEngine {
         self.queue.push_render(
             page_index,
             scale,
+            pt_w,
+            pt_h,
             request_gen,
             doc_gen,
             priority,
@@ -794,6 +1280,60 @@ impl PdfEngine {
         )?;
         rx.recv()
             .map_err(|_| MobiError::Internal("PDF worker dropped reply".into()))?
+    }
+
+    /// Update the center-out progressive rendering focus for the live BMP viewer.
+    pub fn set_render_focus(&self, center_page: usize, scale: f64, request_gen: u64) {
+        self.set_render_focus_with_format(center_page, scale, request_gen, RenderFormat::Bmp);
+    }
+
+    /// Update the center-out progressive rendering focus with an explicit output format.
+    pub fn set_render_focus_with_format(
+        &self,
+        center_page: usize,
+        scale: f64,
+        request_gen: u64,
+        format: RenderFormat,
+    ) {
+        let latest = self.sync_render_generation(request_gen);
+        if request_gen != 0 && request_gen < latest {
+            return;
+        }
+        let Some((doc_gen, page_sizes)) = self
+            .snapshot
+            .lock()
+            .ok()
+            .map(|s| (s.doc_generation, s.page_sizes.clone()))
+        else {
+            return;
+        };
+        let cache_max_bytes = self.cache.lock().map(|c| c.max_bytes()).unwrap_or(48 * 1024 * 1024);
+        self.queue.set_render_focus(RenderFocusRequest {
+            center_page,
+            scale,
+            request_gen,
+            doc_generation: doc_gen,
+            page_sizes,
+            cache_max_bytes,
+            format,
+        });
+    }
+
+    /// Check whether a page at the given dimensions/scale and format is currently cached.
+    pub fn is_page_cached(
+        &self,
+        page_index: usize,
+        scale: f64,
+        pt_w: f64,
+        pt_h: f64,
+        format: RenderFormat,
+    ) -> bool {
+        let doc_gen = self.doc_generation.load(Ordering::SeqCst);
+        let key = make_cache_key(doc_gen, page_index, pt_w, pt_h, scale);
+        self.cache
+            .lock()
+            .map(|c| c.contains(&key, format))
+            .unwrap_or(false)
     }
 
     /// Non-blocking BMP render for `mobipage://` protocol: checks cache synchronously,
@@ -835,6 +1375,8 @@ impl PdfEngine {
         if let Err(err) = self.queue.push_render(
             page_index,
             scale,
+            pt_w,
+            pt_h,
             request_gen,
             doc_gen,
             priority,
@@ -884,6 +1426,8 @@ impl PdfEngine {
         if let Err(err) = self.queue.push_render(
             page_index,
             scale,
+            pt_w,
+            pt_h,
             request_gen,
             doc_gen,
             priority,
@@ -1075,7 +1619,7 @@ fn run_primary_worker(
 ) {
     let mut has_unsaved = false;
 
-    while let Some(task) = queue.pop_next_primary(&render_generation) {
+    while let Some(task) = queue.pop_next_primary(&render_generation, &snapshot, &cache) {
         match task {
             PrimaryTask::Control(cmd) => match cmd {
                 ControlCommand::GetMetadata { reply } => {
@@ -1186,6 +1730,7 @@ fn run_primary_worker(
                         &text_cache,
                         &links_cache,
                         &snapshot,
+                        &queue,
                         &doc_generation,
                         &mut has_unsaved,
                         &unsaved_flag,
@@ -1201,6 +1746,7 @@ fn run_primary_worker(
                         &text_cache,
                         &links_cache,
                         &snapshot,
+                        &queue,
                         &doc_generation,
                         &mut has_unsaved,
                         &unsaved_flag,
@@ -1217,6 +1763,7 @@ fn run_primary_worker(
                         &text_cache,
                         &links_cache,
                         &snapshot,
+                        &queue,
                         &doc_generation,
                         &mut has_unsaved,
                         &unsaved_flag,
@@ -1234,6 +1781,7 @@ fn run_primary_worker(
                     doc_generation.load(Ordering::SeqCst),
                     &render_generation,
                     &cache,
+                    &queue,
                 );
             }
             PrimaryTask::Query(query) => {
@@ -1252,7 +1800,7 @@ fn run_pool_worker(
 ) {
     let mut local_doc: Option<(u64, poppler::Document)> = None;
 
-    while let Some(task) = queue.pop_next_pool(&render_generation, &snapshot) {
+    while let Some(task) = queue.pop_next_pool(&render_generation, &snapshot, &cache) {
         let current_doc_gen = doc_generation.load(Ordering::SeqCst);
         let snap_info = snapshot
             .lock()
@@ -1273,7 +1821,10 @@ fn run_pool_worker(
                 Err(e) => {
                     log::error!("pool worker failed to open Poppler doc: {e}");
                     if let PoolTask::Render(r) = task {
-                        r.reply.send_stale();
+                        let extra = queue.take_in_flight_waiters(&r.key);
+                        for w in r.waiters.into_iter().chain(extra) {
+                            w.send_stale();
+                        }
                     }
                     continue;
                 }
@@ -1286,7 +1837,14 @@ fn run_pool_worker(
 
         match task {
             PoolTask::Render(render) => {
-                execute_render_task(doc, render, current_doc_gen, &render_generation, &cache);
+                execute_render_task(
+                    doc,
+                    render,
+                    current_doc_gen,
+                    &render_generation,
+                    &cache,
+                    &queue,
+                );
             }
             PoolTask::Query(query) => {
                 execute_query_task(doc, query);
@@ -1319,29 +1877,101 @@ fn execute_query_task(doc: &poppler::Document, query: QueryCommand) {
     }
 }
 
+struct InFlightCleanupGuard<'a> {
+    queue: &'a WorkQueue,
+    key: InFlightKey,
+    completed: bool,
+}
+
+impl Drop for InFlightCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let extra = self.queue.take_in_flight_waiters(&self.key);
+            for w in extra {
+                w.send_stale();
+            }
+        }
+    }
+}
+
+fn deliver_rgba_waiters(waiters: Vec<RenderReply>, res: &Result<RenderedPage>) {
+    for w in waiters {
+        match w {
+            RenderReply::Rgba(tx) => {
+                let _ = tx.send(clone_render_result(res));
+            }
+            RenderReply::RgbaCb(cb) => cb(clone_render_result(res)),
+            RenderReply::Bmp(_) => {}
+        }
+    }
+}
+
+fn deliver_bmp_waiters(waiters: Vec<RenderReply>, res: &Result<RenderedBmp>) {
+    for w in waiters {
+        if let RenderReply::Bmp(cb) = w {
+            cb(clone_bmp_result(res));
+        }
+    }
+}
+
+fn clone_render_result(res: &Result<RenderedPage>) -> Result<RenderedPage> {
+    match res {
+        Ok(p) => Ok(p.clone()),
+        Err(e) => Err(MobiError::Pdf(e.to_string())),
+    }
+}
+
+fn clone_bmp_result(res: &Result<RenderedBmp>) -> Result<RenderedBmp> {
+    match res {
+        Ok(b) => Ok(b.clone()),
+        Err(e) => Err(MobiError::Pdf(e.to_string())),
+    }
+}
+
 fn execute_render_task(
     doc: &poppler::Document,
     render: QueuedRender,
     current_doc_gen: u64,
     render_generation: &AtomicU64,
     cache: &Arc<Mutex<BoundedRenderCache>>,
+    queue: &WorkQueue,
 ) {
+    let mut guard = InFlightCleanupGuard {
+        queue,
+        key: render.key,
+        completed: false,
+    };
+
+    let finish_stale = |guard: &mut InFlightCleanupGuard<'_>, waiters: Vec<RenderReply>| {
+        let extra = guard.queue.take_in_flight_waiters(&guard.key);
+        guard.completed = true;
+        for w in waiters.into_iter().chain(extra) {
+            w.send_stale();
+        }
+    };
+
     if render.doc_generation != 0 && render.doc_generation != current_doc_gen {
-        render.reply.send_stale();
+        finish_stale(&mut guard, render.waiters);
         return;
     }
     if render.request_gen != 0 && render.request_gen < render_generation.load(Ordering::SeqCst) {
-        render.reply.send_stale();
+        finish_stale(&mut guard, render.waiters);
         return;
     }
 
+    let is_bmp = render.key.4 == RenderFormat::Bmp.tag();
     let Some(page) = doc.page(render.page_index as i32) else {
-        match render.reply {
-            RenderReply::Rgba(tx) => {
-                let _ = tx.send(Err(MobiError::PageOutOfRange(render.page_index)));
+        let extra = guard.queue.take_in_flight_waiters(&guard.key);
+        guard.completed = true;
+        let err_msg = format!("page index {} out of range", render.page_index);
+        for w in render.waiters.into_iter().chain(extra) {
+            match w {
+                RenderReply::Rgba(tx) => {
+                    let _ = tx.send(Err(MobiError::PageOutOfRange(render.page_index)));
+                }
+                RenderReply::RgbaCb(cb) => cb(Err(MobiError::PageOutOfRange(render.page_index))),
+                RenderReply::Bmp(cb) => cb(Err(MobiError::Pdf(err_msg.clone()))),
             }
-            RenderReply::RgbaCb(cb) => cb(Err(MobiError::PageOutOfRange(render.page_index))),
-            RenderReply::Bmp(cb) => cb(Err(MobiError::PageOutOfRange(render.page_index))),
         }
         return;
     };
@@ -1355,67 +1985,76 @@ fn execute_render_task(
         render.scale,
     );
 
-    match render.reply {
-        RenderReply::Rgba(tx) => {
-            if let Ok(mut guard) = cache.lock()
-                && let Some(hit) = guard.get(&key)
-            {
-                let _ = tx.send(Ok((*hit).clone()));
-                return;
-            }
-            let res = render_page_rgba(&page, render.scale).and_then(|rendered| {
-                if render.request_gen != 0
-                    && render.request_gen < render_generation.load(Ordering::SeqCst)
-                {
-                    return Err(MobiError::Pdf("stale render cancelled".into()));
-                }
-                if let Ok(mut guard) = cache.lock() {
-                    guard.put(key, Arc::new(rendered.clone()));
-                }
-                Ok(rendered)
-            });
-            let _ = tx.send(res);
+    if is_bmp {
+        if let Ok(mut c) = cache.lock()
+            && let Some(hit) = c.get_bmp(&key)
+        {
+            let extra = guard.queue.take_in_flight_waiters(&guard.key);
+            guard.completed = true;
+            let all: Vec<_> = render.waiters.into_iter().chain(extra).collect();
+            deliver_bmp_waiters(all, &Ok((*hit).clone()));
+            return;
         }
-        RenderReply::RgbaCb(cb) => {
-            if let Ok(mut guard) = cache.lock()
-                && let Some(hit) = guard.get(&key)
-            {
-                cb(Ok((*hit).clone()));
-                return;
-            }
-            let res = render_page_rgba(&page, render.scale).and_then(|rendered| {
-                if render.request_gen != 0
-                    && render.request_gen < render_generation.load(Ordering::SeqCst)
-                {
-                    return Err(MobiError::Pdf("stale render cancelled".into()));
-                }
-                if let Ok(mut guard) = cache.lock() {
-                    guard.put(key, Arc::new(rendered.clone()));
-                }
-                Ok(rendered)
-            });
-            cb(res);
+        let rendered = render_page_bmp(&page, render.scale);
+        let extra = guard.queue.take_in_flight_waiters(&guard.key);
+        guard.completed = true;
+        let all_waiters: Vec<_> = render.waiters.into_iter().chain(extra).collect();
+
+        let obsolete_bg = all_waiters.is_empty()
+            && ((render.request_gen != 0
+                && render.request_gen < render_generation.load(Ordering::SeqCst))
+                || (render.focus_gen != 0 && render.focus_gen < queue.current_focus_gen()));
+        if obsolete_bg {
+            return;
         }
-        RenderReply::Bmp(cb) => {
-            if let Ok(mut guard) = cache.lock()
-                && let Some(hit) = guard.get_bmp(&key)
-            {
-                cb(Ok((*hit).clone()));
-                return;
+        if render.request_gen != 0 && render.request_gen < render_generation.load(Ordering::SeqCst)
+        {
+            for w in all_waiters {
+                w.send_stale();
             }
-            let res = render_page_bmp(&page, render.scale).and_then(|bmp| {
-                if render.request_gen != 0
-                    && render.request_gen < render_generation.load(Ordering::SeqCst)
-                {
-                    return Err(MobiError::Pdf("stale render cancelled".into()));
-                }
-                if let Ok(mut guard) = cache.lock() {
-                    guard.put_bmp(key, Arc::new(bmp.clone()));
-                }
-                Ok(bmp)
-            });
-            cb(res);
+            return;
         }
+        if let Ok(ref bmp) = rendered
+            && let Ok(mut c) = cache.lock()
+        {
+            c.put_bmp(key, Arc::new(bmp.clone()));
+        }
+        deliver_bmp_waiters(all_waiters, &rendered);
+    } else {
+        if let Ok(mut c) = cache.lock()
+            && let Some(hit) = c.get(&key)
+        {
+            let extra = guard.queue.take_in_flight_waiters(&guard.key);
+            guard.completed = true;
+            let all: Vec<_> = render.waiters.into_iter().chain(extra).collect();
+            deliver_rgba_waiters(all, &Ok((*hit).clone()));
+            return;
+        }
+        let rendered = render_page_rgba(&page, render.scale);
+        let extra = guard.queue.take_in_flight_waiters(&guard.key);
+        guard.completed = true;
+        let all_waiters: Vec<_> = render.waiters.into_iter().chain(extra).collect();
+
+        let obsolete_bg = all_waiters.is_empty()
+            && ((render.request_gen != 0
+                && render.request_gen < render_generation.load(Ordering::SeqCst))
+                || (render.focus_gen != 0 && render.focus_gen < queue.current_focus_gen()));
+        if obsolete_bg {
+            return;
+        }
+        if render.request_gen != 0 && render.request_gen < render_generation.load(Ordering::SeqCst)
+        {
+            for w in all_waiters {
+                w.send_stale();
+            }
+            return;
+        }
+        if let Ok(ref page_rgba) = rendered
+            && let Ok(mut c) = cache.lock()
+        {
+            c.put(key, Arc::new(page_rgba.clone()));
+        }
+        deliver_rgba_waiters(all_waiters, &rendered);
     }
 }
 
@@ -1429,6 +2068,7 @@ fn switch_doc_inner(
     text_cache: &Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: &Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
     snapshot: &Arc<Mutex<PdfSnapshot>>,
+    queue: &Arc<WorkQueue>,
     doc_generation: &Arc<AtomicU64>,
     has_unsaved: &mut bool,
     unsaved_flag: &Arc<AtomicBool>,
@@ -1442,6 +2082,7 @@ fn switch_doc_inner(
         text_cache,
         links_cache,
         snapshot,
+        queue,
         doc_generation,
         has_unsaved,
         unsaved_flag,
@@ -1459,6 +2100,7 @@ fn reload_doc_inner(
     text_cache: &Arc<Mutex<LruCache<(u64, usize), PageTextLayout>>>,
     links_cache: &Arc<Mutex<HashMap<(u64, usize), PageLinksDto>>>,
     snapshot: &Arc<Mutex<PdfSnapshot>>,
+    queue: &Arc<WorkQueue>,
     doc_generation: &Arc<AtomicU64>,
     has_unsaved: &mut bool,
     unsaved_flag: &Arc<AtomicBool>,
@@ -1469,10 +2111,13 @@ fn reload_doc_inner(
     *has_unsaved = false;
     unsaved_flag.store(false, Ordering::SeqCst);
     let new_gen = doc_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let new_sizes = collect_page_sizes(doc);
+    queue.clear_center_out();
     if let Ok(mut guard) = snapshot.lock() {
         guard.doc_generation = new_gen;
         guard.snapshot_version += 1;
         guard.bytes = new_bytes;
+        guard.page_sizes = new_sizes;
         guard.dirty_pages.clear();
     }
     if let Ok(mut guard) = cache.lock() {
@@ -1632,13 +2277,7 @@ fn compute_file_sha256_bytes(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn build_metadata(
-    path: &Path,
-    doc: &poppler::Document,
-    content_hash: &str,
-    generation: u64,
-    has_unsaved_changes: bool,
-) -> DocumentMetadata {
+fn collect_page_sizes(doc: &poppler::Document) -> Vec<PageSize> {
     let page_count = doc.n_pages().max(0) as usize;
     let mut page_sizes = Vec::with_capacity(page_count);
     for idx in 0..page_count {
@@ -1648,6 +2287,18 @@ fn build_metadata(
             .unwrap_or((612.0, 792.0));
         page_sizes.push(PageSize { width, height });
     }
+    page_sizes
+}
+
+fn build_metadata(
+    path: &Path,
+    doc: &poppler::Document,
+    content_hash: &str,
+    generation: u64,
+    has_unsaved_changes: bool,
+) -> DocumentMetadata {
+    let page_sizes = collect_page_sizes(doc);
+    let page_count = page_sizes.len();
 
     let file_name = path
         .file_name()
